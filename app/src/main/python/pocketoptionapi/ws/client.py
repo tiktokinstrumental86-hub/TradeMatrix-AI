@@ -63,39 +63,35 @@ class WebsocketClient:
         self._post_auth_done = False
 
     def _parse_ssid(self) -> None:
-        """Parses uid, isDemo, and the full session from the raw SSID string.
-
-        The session value often contains internal double-quotes (PHP serialized
-        format like ``a:4:{s:10:"session_id";...}hash``).  A simple
-        ``[^"]+`` regex truncates it at the first internal quote.  Instead we
-        use a greedy pattern anchored to ``"isDemo"`` which only appears once.
-
-        The session value captured by the regex still carries JSON escape
-        sequences (``\\"`` for an embedded double-quote) because it was
-        extracted from inside a JSON string literal.  We JSON-decode it so
-        that ``_build_auth_message`` → ``json.dumps`` only applies one layer
-        of escaping — matching what the browser originally sent.
-        """
+        """Parse the complete 42["auth", {...}] packet as JSON."""
         try:
             ssid_str = self.ssid or ""
+            text = ssid_str.strip().lstrip("\ufeff")
+            if text.startswith("42"):
+                text = text[2:]
+            event = json.loads(text)
+            if not isinstance(event, list) or len(event) < 2 or event[0] != "auth" or not isinstance(event[1], dict):
+                raise ValueError("Packet is not a complete auth event")
 
-            is_demo_match = re.search(r'"isDemo"\s*:\s*(\d+)', ssid_str)
-            uid_match = re.search(r'"uid"\s*:\s*(\d+)', ssid_str)
-
-            self.is_demo = bool(int(is_demo_match.group(1))) if is_demo_match else True
-            self.uid = int(uid_match.group(1)) if uid_match else None
-
-            session_match = re.search(r'"session"\s*:\s*"(.*)",\s*"isDemo"', ssid_str)
-            session_raw = session_match.group(1) if session_match else ""
-
-            # JSON-decode the captured session to strip one layer of escaping.
-            # e.g. captured \" (backslash+quote) → actual " character.
-            # json.dumps in _build_auth_message will then re-encode it correctly.
+            self.auth_payload = dict(event[1])
+            session = self.auth_payload.get("sessionToken") or self.auth_payload.get("session")
+            if not isinstance(session, str) or not session:
+                raise ValueError("Missing sessionToken")
+            self.session = session
+            uid = self.auth_payload.get("uid")
             try:
-                self.session = json.loads('"' + session_raw + '"')
-            except (json.JSONDecodeError, ValueError):
-                # Fallback for sessions without JSON escapes (simple demo tokens).
-                self.session = session_raw
+                self.uid = int(uid) if isinstance(uid, str) and uid.isdigit() else uid
+            except (TypeError, ValueError):
+                self.uid = uid
+
+            is_demo = self.auth_payload.get("isDemo")
+            if isinstance(is_demo, bool):
+                self.is_demo = is_demo
+            elif is_demo is not None:
+                self.is_demo = str(is_demo).lower() not in ("0", "false")
+            else:
+                current_url = str(self.auth_payload.get("currentUrl") or "").lower()
+                self.is_demo = "/real-" not in current_url and "/live-" not in current_url
 
             logger.info(
                 "SSID parsed: %s mode, uid=%s, session_len=%d",
@@ -105,25 +101,19 @@ class WebsocketClient:
             )
 
         except Exception as e:
-            logger.warning(f"Error parsing SSID, defaulting to demo: {e}")
+            logger.warning("Error parsing auth packet: %s", e)
             self.is_demo = True
             self.uid = None
             self.session = ""
+            self.auth_payload = {}
 
     def _build_auth_message(self) -> str:
-        """Builds the auth message with properly JSON-escaped session value.
-
-        ``json.dumps`` handles escaping internal double-quotes in the PHP
-        session string so the server receives valid JSON.
-        """
-        auth_payload = {
-            "session": self.session,
-            "isDemo": 1 if self.is_demo else 0,
-            "uid": self.uid,
-            "platform": 2,
-            "isFastHistory": True,
-            "isOptimized": True,
-        }
+        """Serialize the original auth object without exposing it in logs."""
+        auth_payload = dict(self.auth_payload)
+        auth_payload["session"] = self.session
+        auth_payload["sessionToken"] = self.session
+        auth_payload["uid"] = self.uid
+        auth_payload["isDemo"] = 1 if self.is_demo else 0
         return f'42{json.dumps(["auth", auth_payload])}'
 
     # ------------------------------------------------------------------
@@ -368,7 +358,10 @@ class WebsocketClient:
             self.message = message
             try:
                 await self.websocket.send(message)
-                logger.debug(f"Sent: {message[:200]}")
+                if message.startswith("42") and '"auth"' in message:
+                    logger.debug("Sent auth event (session redacted)")
+                else:
+                    logger.debug("Sent Socket.IO message")
             except Exception as e:
                 logger.error(f"Send error: {e}")
                 raise ConnectionError(f"Send error: {e}")
@@ -415,7 +408,7 @@ class WebsocketClient:
         elif message.startswith('40{"sid":'):
             logger.debug("Handshake: namespace connected, sending auth")
             auth_msg = self._build_auth_message()
-            logger.info(f"Sending auth: {auth_msg[:120]}...")
+            logger.info("Sending auth event (session redacted)")
             await ws.send(auth_msg)
         elif message == "41":
             logger.error("Handshake: namespace disconnect (41) — credentials rejected")
@@ -423,6 +416,30 @@ class WebsocketClient:
             global_value.check_websocket_if_error = True
             global_value.websocket_error_reason = "Unauthorized: credentials rejected by server (namespace disconnect 41)"
             await ws.close()
+        elif message.startswith("42"):
+            try:
+                event = json.loads(message[2:])
+                if isinstance(event, list) and event:
+                    event_type = event[0]
+                    event_data = event[1] if len(event) > 1 else None
+                    if event_type == "successauth":
+                        if isinstance(event_data, dict):
+                            global_value.account_id = event_data.get("id") or event_data.get("accountId") or event_data.get("uid")
+                        await self._mark_connected_and_post_auth()
+                    elif event_type == "updateAssets":
+                        await self._handle_assets_update(event_data)
+                    elif event_type == "updateStream" and isinstance(event_data, list):
+                        for stream_data in event_data:
+                            if isinstance(stream_data, list) and len(stream_data) >= 3:
+                                asset, timestamp, price = stream_data[0], stream_data[1], stream_data[2]
+                                self.api.time_sync.synchronize(timestamp)
+                                self.api._on_stream_tick(asset, timestamp, price)
+                    elif event_type == "loadHistoryPeriodFast" and isinstance(event_data, dict):
+                        self.api.history_data = event_data
+                        self.api._history_data_event.set()
+            except json.JSONDecodeError:
+                if "NotAuthorized" in message:
+                    await self._handle_unauthorized()
         elif message.startswith("451-["):
             await self._handle_451_message(message)
         elif message.startswith("42") and "NotAuthorized" in message:

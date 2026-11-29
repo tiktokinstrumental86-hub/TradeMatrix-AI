@@ -32,28 +32,38 @@ class MainActivity : Activity() {
 
     private lateinit var pairSpinner: Spinner
     private lateinit var expirationSpinner: Spinner
-    private lateinit var yahooStatus: TextView
-    private lateinit var yahooResult: TextView
     private lateinit var pocketStatus: TextView
     private lateinit var pocketResult: TextView
-    private lateinit var compareResult: TextView
+    private lateinit var syncStatus: TextView
     private lateinit var historyView: TextView
     private lateinit var ssidInput: EditText
     private var pocketAssets = linkedMapOf<String, JSONObject>()
 
-    private var yahooSnapshot: MarketSnapshot? = null
-    private var yahooConnected = false
     private var pocketAccountConfirmed = false
     private var pocketAccountId: String? = null
+    private var pocketAccountType = "—"
+    private var pocketTimeSynced = false
+    private var pocketServerTimestamp = 0L
     private var pocketState = PocketConnectionState.DISCONNECTED
     private var pocketLatestPrice: Double? = null
     private var pocketLatestTimestamp = 0L
     private val pocketCandles = mutableListOf<Candle>()
+    private var signalExpiresMillis = 0L
+    private var signalEndPrice: Double? = null
+    private var signalResultChecked = false
+    private var serverTimeConfirmedMillis = 0L
+    private var localTimeConfirmedMillis = 0L
+    private var refreshTick = 0
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
-            refreshYahoo(showErrors = false)
-            handler.postDelayed(this, 60_000)
+            if (pocketAccountConfirmed) {
+                refreshTick++
+                if (refreshTick % 15 == 0) refreshPocketMarket(showErrors = false)
+                if (refreshTick % 5 == 0) refreshDealStatus()
+            }
+            updateSignalCountdown()
+            handler.postDelayed(this, 1_000)
         }
     }
 
@@ -73,7 +83,7 @@ class MainActivity : Activity() {
         scroll.addView(content)
 
         content.addView(title("Trade Matrix AI", 28f))
-        content.addView(title("Аналитический сканер · 2 независимых источника", 14f))
+        content.addView(title("Аналитический сканер · Pocket Option", 14f))
 
         content.addView(title("Валютная пара", 18f))
         pairSpinner = Spinner(this)
@@ -93,25 +103,15 @@ class MainActivity : Activity() {
         expirationSpinner.setSelection(expIndex)
         content.addView(expirationSpinner)
 
-        content.addView(title("YAHOO FINANCE", 20f))
-        yahooStatus = TextView(this).apply {
-            text = "Статус: НЕ ПОДКЛЮЧЕНО\nИсточник: Yahoo Chart API\nПоследняя котировка: —"
-            textSize = 14f
-            setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(0xFF232A31.toInt())
-            setPadding(12, 12, 12, 12)
-        }
-        content.addView(yahooStatus)
-        content.addView(Button(this).apply {
-            text = "ПОЛУЧИТЬ СИГНАЛ YAHOO FINANCE"
-            setOnClickListener { requestYahooSignal() }
-        })
-        yahooResult = TextView(this)
-        content.addView(resultText(yahooResult, "YAHOO РЕЗУЛЬТАТ\nНажмите для получения сигнала"))
-
         content.addView(title("POCKET OPTION", 20f))
+        content.addView(Button(this).apply {
+            text = "ПОДКЛЮЧИТЬ POCKET OPTION"
+            setOnClickListener {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/en/cabinet/demo-quick-high-low")))
+            }
+        })
         ssidInput = EditText(this).apply {
-            hint = "Полный SSID auth payload (42[...])"
+            hint = "Вставьте полный пакет авторизации Pocket Option"
             setTextColor(0xFFFFFFFF.toInt())
             setHintTextColor(0xFF9AA7B2.toInt())
             setBackgroundColor(0xFF232A31.toInt())
@@ -126,7 +126,9 @@ class MainActivity : Activity() {
             setOnClickListener { verifyPocketAccount() }
         })
         pocketStatus = TextView(this).apply {
-            text = "Состояние: НЕ ПОДКЛЮЧЕНО\nID аккаунта: не получен\nSSID: не введён"
+            text = "POCKET OPTION: DISCONNECTED\nТип аккаунта: —\nID аккаунта: не получен\n" +
+                "Авторизация: не подтверждена\nWebSocket: отключён\nКотировки: недоступны\n" +
+                "Последнее обновление: —\nСинхронизация времени: не подтверждена"
             textSize = 14f
             setTextColor(0xFFFFFFFF.toInt())
             setBackgroundColor(0xFF232A31.toInt())
@@ -139,14 +141,14 @@ class MainActivity : Activity() {
         })
         pocketResult = TextView(this)
         content.addView(resultText(pocketResult, "POCKET РЕЗУЛЬТАТ\nПодключение ещё не подтверждено"))
-
-        content.addView(title("СРАВНЕНИЕ ДВУХ ИСТОЧНИКОВ", 20f))
-        content.addView(Button(this).apply {
-            text = "СРАВНИТЬ АНАЛИЗ"
-            setOnClickListener { compareSources() }
-        })
-        compareResult = TextView(this)
-        content.addView(resultText(compareResult, "Сравнение ещё не выполнено"))
+        syncStatus = TextView(this).apply {
+            text = "Синхронизация: ручной режим\nВалюта и экспирация выбираются вручную."
+            textSize = 13f
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundColor(0xFF232A31.toInt())
+            setPadding(12, 12, 12, 12)
+        }
+        content.addView(syncStatus)
 
         content.addView(title("Факторы анализа", 18f))
         linkedMapOf(
@@ -177,7 +179,6 @@ class MainActivity : Activity() {
         pairSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 prefs.edit().putInt("selectedPair", position).apply()
-                refreshYahoo(showErrors = false)
                 if (pocketAccountConfirmed) subscribePocketPair()
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -187,6 +188,7 @@ class MainActivity : Activity() {
                 MarketDataRepository.expirations.getOrNull(position)?.first?.let {
                     prefs.edit().putInt("expirationSeconds", it).apply()
                 }
+                if (pocketAccountConfirmed) subscribePocketPair()
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
@@ -194,8 +196,7 @@ class MainActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
 
-        handler.postDelayed(refreshRunnable, 60_000)
-        refreshYahoo(showErrors = false)
+        handler.postDelayed(refreshRunnable, 1_000)
     }
 
     override fun onDestroy() {
@@ -229,7 +230,7 @@ class MainActivity : Activity() {
     private fun verifyPocketAccount() {
         val ssid = ssidInput.text?.toString()?.trim().orEmpty()
         if (ssid.isBlank()) {
-            pocketStatus.text = "Состояние: ОЖИДАНИЕ АВТОРИЗАЦИИ\nВведите ваш полный SSID auth payload. Пароль не запрашивается."
+            pocketStatus.text = "Состояние: ОЖИДАНИЕ АВТОРИЗАЦИИ\nВставьте полный пакет авторизации. Пароль не запрашивается."
             return
         }
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
@@ -240,25 +241,29 @@ class MainActivity : Activity() {
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
-                    put("error", error.message ?: "Python bridge unavailable")
+                    put("code", "PYTHON_BRIDGE_ERROR")
+                    put("error", "Python bridge unavailable: ${error.javaClass.simpleName}")
                 }
             }
             handler.post {
                 if (result.optBoolean("ok", false)) {
                     pocketAccountConfirmed = true
                     pocketAccountId = result.optString("account_id").takeIf { it.isNotBlank() }
+                    pocketAccountType = result.optString("account_type", "—")
+                    pocketTimeSynced = result.optBoolean("time_synced", false)
+                    pocketServerTimestamp = result.optLong("server_timestamp", 0L).let { if (it > 1_000_000_000_000) it else it * 1000 }
                     pocketState = PocketConnectionState.ACCOUNT_CONFIRMED
-                    pocketStatus.text = "Состояние: АККАУНТ ПОДТВЕРЖДЁН\n" +
-                        "ID аккаунта: ${pocketAccountId ?: "получен сервером без ID"}\n" +
-                        "Время сервера синхронизировано"
                     loadPocketAssets(result.optJSONObject("assets"))
+                    updatePocketStatus("Сервер подтвердил авторизацию")
                     subscribePocketPair()
                 } else {
                     pocketAccountConfirmed = false
                     pocketAccountId = null
                     pocketState = PocketConnectionState.ERROR
+                    val code = result.optString("code", "WEBSOCKET_CONNECT_ERROR")
                     pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
-                        (result.optString("error", "PocketOptionApi did not confirm the session"))
+                        "$code\n" +
+                        result.optString("error", "PocketOptionApi did not confirm the session")
                 }
             }
         }
@@ -268,21 +273,36 @@ class MainActivity : Activity() {
         pocketAssets.clear()
         if (assetsObject == null) return
         val keys = assetsObject.keys()
+        val syncedNames = mutableListOf<String>()
+        var expirationSyncAvailable = false
         while (keys.hasNext()) {
             val symbol = keys.next()
             val info = assetsObject.optJSONObject(symbol) ?: continue
             if (info.optBoolean("is_available", false)) {
                 pocketAssets[symbol] = info
+                val name = info.optString("name", symbol)
+                syncedNames += "$name [${if (symbol.endsWith("_otc")) "OTC" else "обычный"}]"
+                val timeframes = info.optJSONArray("timeframes")
+                if (timeframes != null && timeframes.length() > 0) expirationSyncAvailable = true
             }
+        }
+        syncStatus.text = if (syncedNames.isEmpty()) {
+            "POCKET OPTION SYNC\nASSETS: MANUAL SELECTION\n" +
+                "EXPIRATION: MANUAL SELECTION\nИспользуется ручной список."
+        } else {
+            "POCKET OPTION SYNC\nASSETS: SYNCHRONIZED (${syncedNames.size} доступно)\n" +
+                "EXPIRATION: ${if (expirationSyncAvailable) "SYNCHRONIZED" else "MANUAL SELECTION"}\n" +
+                syncedNames.take(12).joinToString("\n")
         }
     }
 
     private fun subscribePocketPair() {
         val symbol = pocketSymbol()
         if (symbol.isBlank()) return
+        val period = currentExpiration().first
         executor.execute {
             val result = try {
-                PocketPythonBridge.subscribe(symbol, 60)
+                PocketPythonBridge.subscribe(symbol, period)
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
@@ -317,89 +337,45 @@ class MainActivity : Activity() {
             PocketConnectionState.RECONNECTING -> "ПЕРЕПОДКЛЮЧЕНИЕ"
             PocketConnectionState.ERROR -> "ОШИБКА ПОДКЛЮЧЕНИЯ"
         }
-        pocketStatus.text = "Состояние: $stateText\n" +
-            "ID аккаунта: ${pocketAccountId ?: "не получен"}\n" +
+        val connected = pocketAccountConfirmed && (
+            pocketState == PocketConnectionState.CONNECTED ||
+                pocketState == PocketConnectionState.RECEIVING_QUOTES
+            )
+        val quotes = pocketLatestPrice != null &&
+            pocketLatestTimestamp > 0 &&
+            (System.currentTimeMillis() - pocketLatestTimestampMillis()).coerceAtLeast(0) <= 5 * 60_000
+        val serverMillis = serverTimeMillis()
+        val localMillis = System.currentTimeMillis()
+        val timeDelta = if (pocketTimeSynced && serverMillis > 0) {
+            kotlin.math.abs(serverMillis - localMillis) / 1000
+        } else null
+        pocketStatus.text =
+            "POCKET OPTION: ${if (connected) "CONNECTED" else "DISCONNECTED"}\n" +
+            "POCKET OPTION CONNECTION\n" +
+            "Состояние: $stateText\n" +
+            "Тип аккаунта: $pocketAccountType\n" +
+            "DEMO / REAL: $pocketAccountType\n" +
+            "ID аккаунта: ${pocketAccountId ?: "не получен сервером"}\n" +
+            "Авторизация: ${if (pocketAccountConfirmed) "CONFIRMED" else "NOT CONFIRMED"}\n" +
+            "WebSocket: ${if (connected) "CONNECTED" else "DISCONNECTED"}\n" +
+            "ASSETS: ${if (pocketAssets.isNotEmpty()) "SYNCHRONIZED" else "MANUAL SELECTION"}\n" +
+            "EXPIRATION: MANUAL SELECTION\n" +
+            "Котировки: ${if (quotes) "RECEIVING" else "UNAVAILABLE"}\n" +
             "Последняя котировка: ${pocketLatestPrice?.let { "%.5f".format(Locale.US, it) } ?: "—"}\n" +
+            "Последнее обновление: ${if (pocketLatestTimestamp > 0) formatMillis(pocketLatestTimestampMillis()) else "—"}\n" +
+            "Синхронизация времени: ${if (pocketTimeSynced) "CONFIRMED" else "NOT CONFIRMED"}\n" +
+            "SERVER TIME: ${if (pocketTimeSynced) formatMillis(serverMillis) else "NOT SYNCHRONIZED"}\n" +
+            "LOCAL TIME: ${formatMillis(localMillis)}\n" +
+            "TIME DIFFERENCE: ${timeDelta?.let { "$it sec" } ?: "—"}\n" +
             "$detail"
     }
 
-    private fun refreshYahoo(showErrors: Boolean) {
-        val instrument = currentInstrument()
-        executor.execute {
-            val loaded = MarketDataRepository.fetch(instrument)
-            handler.post {
-                loaded.fold(
-                    onSuccess = { snapshot ->
-                        yahooSnapshot = snapshot
-                        yahooConnected = true
-                        val age = (System.currentTimeMillis() - snapshot.timestampMillis).coerceAtLeast(0)
-                        val ageText = "${age / 60_000} мин"
-                        val candleCount = snapshot.candles.size
-                        yahooStatus.text = "Статус: ${if (age <= 5 * 60_000) "ПОДКЛЮЧЕНО" else "ДАННЫЕ УСТАРЕЛИ"}\n" +
-                            "Пара: ${snapshot.displayName}\nИсточник: YAHOO FINANCE (periodic HTTP polling)\n" +
-                            "Цена: ${"%.5f".format(Locale.US, snapshot.currentPrice)}\n" +
-                            "Последнее обновление: ${formatMillis(snapshot.timestampMillis)}\n" +
-                            "Возраст свечи: $ageText\nСвечей получено: $candleCount\n" +
-                            "Обновление каждые 60 секунд; не WebSocket"
-                    },
-                    onFailure = { error ->
-                        yahooConnected = false
-                        yahooStatus.text = "Статус: НЕ ПОДКЛЮЧЕНО\nИсточник: YAHOO FINANCE\n${error.message}"
-                        if (showErrors) Toast.makeText(this, error.message, Toast.LENGTH_LONG).show()
-                    },
-                )
-            }
-        }
-    }
-
-    private fun requestYahooSignal() {
-        refreshAndAnalyzeYahoo()
-    }
-
-    private fun refreshAndAnalyzeYahoo(onResult: ((SourceAnalysisResult) -> Unit)? = null) {
-        val instrument = currentInstrument()
-        val expiration = currentExpiration()
-        executor.execute {
-            val loaded = MarketDataRepository.fetch(instrument)
-            handler.post {
-                loaded.fold(
-                    onSuccess = { snapshot ->
-                        yahooSnapshot = snapshot
-                        yahooConnected = true
-                        val result = YahooAnalysisEngine.analyze(snapshot, expiration.first, strategyConfig())
-                        val text = formatSourceResult("YAHOO FINANCE", instrument.displayName, expiration.second, result)
-                        yahooStatus.text = "Статус: ${if (result.available) "ПОДКЛЮЧЕНО" else "ДАННЫЕ УСТАРЕЛИ"}\n" +
-                            "Пара: ${snapshot.displayName}\nИсточник: YAHOO FINANCE (HTTP polling)\n" +
-                            "Цена: ${"%.5f".format(Locale.US, snapshot.currentPrice)}\n" +
-                            "Последнее обновление: ${formatMillis(snapshot.timestampMillis)}\n" +
-                            "Возраст свечи: ${(System.currentTimeMillis() - snapshot.timestampMillis).coerceAtLeast(0) / 60_000} мин\n" +
-                            "Свечей получено: ${snapshot.candles.size}"
-                        yahooResult.text = text
-                        addHistory(instrument.displayName, expiration.second, result.direction?.name ?: "НЕТ СИГНАЛА", result.confidencePercent)
-                        onResult?.invoke(result)
-                    },
-                    onFailure = { error ->
-                        yahooConnected = false
-                        val result = SourceAnalysisResult(
-                            null, null, emptyList(), Double.NaN, 0,
-                            0, false, "Yahoo Finance недоступен: ${error.message}",
-                        )
-                        yahooResult.text = "НЕТ СИГНАЛА\nИсточник: YAHOO FINANCE\n${error.message}"
-                        yahooStatus.text = "Статус: НЕ ПОДКЛЮЧЕНО\n${error.message}"
-                        addHistory(instrument.displayName, expiration.second, "НЕТ СИГНАЛА", null)
-                        onResult?.invoke(result)
-                    },
-                )
-            }
-        }
-    }
-
     private fun pocketSymbol(): String {
-        val display = currentInstrument().displayName.replace("/", "")
-        val otc = "${display}_otc"
-        if (pocketAssets.containsKey(otc)) return otc
-        if (pocketAssets.containsKey(display)) return display
-        return otc
+        val instrument = currentInstrument()
+        if (pocketAssets.containsKey(instrument.symbol)) return instrument.symbol
+        val fallback = instrument.symbol
+        if (pocketAssets.containsKey(fallback)) return fallback
+        return fallback
     }
 
     private fun refreshPocketMarket(showErrors: Boolean, onComplete: (() -> Unit)? = null) {
@@ -410,10 +386,11 @@ class MainActivity : Activity() {
             return
         }
         val symbol = pocketSymbol()
+        val period = currentExpiration().first
         executor.execute {
             val result = try {
-                PocketPythonBridge.subscribe(symbol, 60)
-                PocketPythonBridge.market(symbol, 60, 45000, 1)
+                PocketPythonBridge.subscribe(symbol, period)
+                PocketPythonBridge.market(symbol, period, 45000, 1)
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
@@ -422,6 +399,8 @@ class MainActivity : Activity() {
             }
             handler.post {
                 if (result.optBoolean("ok", false)) {
+                    pocketTimeSynced = result.optBoolean("time_synced", pocketTimeSynced)
+                    pocketServerTimestamp = result.optLong("server_timestamp", pocketServerTimestamp)
                     pocketCandles.clear()
                     val candles = result.optJSONArray("candles")
                     if (candles != null) {
@@ -445,7 +424,8 @@ class MainActivity : Activity() {
                     if (ticks != null && ticks.length() > 0) {
                         val last = ticks.optJSONArray(ticks.length() - 1)
                         if (last != null) {
-                            pocketLatestTimestamp = last.optLong(0)
+                            val rawTimestamp = last.optLong(0)
+                            pocketLatestTimestamp = if (rawTimestamp > 1_000_000_000_000L) rawTimestamp / 1000 else rawTimestamp
                             pocketLatestPrice = last.optDouble(1, Double.NaN).takeIf { it.isFinite() && it > 0 }
                         }
                     }
@@ -490,7 +470,18 @@ class MainActivity : Activity() {
             expiration.first,
             strategyConfig(),
         )
-        pocketResult.text = formatSourceResult("POCKET OPTION", instrument.displayName, expiration.second, result)
+        val formationMillis = if (pocketTimeSynced && serverTimeMillis() > 0) serverTimeMillis() else System.currentTimeMillis()
+        signalExpiresMillis = formationMillis + expiration.first * 1000L
+        signalEndPrice = null
+        signalResultChecked = false
+        val countdown = formatCountdown(signalExpiresMillis - formationMillis)
+        pocketResult.text = formatSourceResult("POCKET OPTION", instrument.displayName, expiration.second, result) +
+            "\nВремя формирования: ${formatMillis(formationMillis)}" +
+            "\nПредполагаемый вход: ${formatMillis(formationMillis)}" +
+            "\nОкончание сигнала: ${formatMillis(signalExpiresMillis)}" +
+            "\nОбратный отсчёт: $countdown" +
+            "\nЦена окончания: —" +
+            "\nРасчётный результат: ОЖИДАЕТ ОКОНЧАНИЯ ЭКСПИРАЦИИ"
         pocketResult.setTextColor(
             when (result.direction) {
                 Direction.CALL -> 0xFF35D07F.toInt()
@@ -498,56 +489,21 @@ class MainActivity : Activity() {
                 null -> 0xFFB0BAC5.toInt()
             }
         )
-        addHistory(instrument.displayName, expiration.second, result.direction?.name ?: "НЕТ СИГНАЛА", result.confidencePercent)
-    }
-
-    private fun compareSources() {
-        val instrument = currentInstrument()
-        val expiration = currentExpiration()
-        refreshAndAnalyzeYahoo { yahoo ->
-            val pocket = PocketAnalysisEngine.analyze(
-                instrument.displayName,
-                pocketState == PocketConnectionState.RECEIVING_QUOTES ||
-                    pocketState == PocketConnectionState.CONNECTED,
-                pocketAccountConfirmed,
-                pocketCandles,
-                pocketLatestPrice,
-                pocketLatestTimestamp,
-                expiration.first,
-                strategyConfig(),
-            )
-            val outcome = SourceComparisonEngine.compare(yahoo, pocket)
-            val outcomeText = when (outcome) {
-                ComparisonOutcome.BOTH_CALL -> "ОБА ИСТОЧНИКА CALL"
-                ComparisonOutcome.BOTH_PUT -> "ОБА ИСТОЧНИКА PUT"
-                ComparisonOutcome.SIGNALS_MATCH -> "СИГНАЛЫ СОВПАДАЮТ"
-                ComparisonOutcome.CONTRADICTION -> "СИГНАЛЫ ПРОТИВОРЕЧАТ ДРУГ ДРУГУ"
-                ComparisonOutcome.INSUFFICIENT_DATA -> "НЕДОСТАТОЧНО ДАННЫХ"
-                ComparisonOutcome.ONE_SOURCE_NOT_CONNECTED -> "ОДИН ИЗ ИСТОЧНИКОВ НЕ ПОДКЛЮЧЁН"
-                ComparisonOutcome.ONE_SOURCE_STALE -> "ОДИН ИЗ ИСТОЧНИКОВ ПЕРЕДАЁТ УСТАРЕВШИЕ ДАННЫЕ"
-            }
-            val syncWarning = synchronizationWarning(yahoo, pocket)
-            compareResult.text = "ИТОГ: $outcomeText\nПара: ${instrument.displayName}\nЭкспирация: ${expiration.second}\n\n" +
-                "YAHOO: ${yahoo.direction?.name ?: "NO SIGNAL"} · ${yahoo.confidencePercent?.let { "$it%" } ?: "—"}\n" +
-                "Цена: ${validPrice(yahoo.price)} · Время: ${formatMillis(yahoo.timestampMillis)} · Возраст: ${sourceAge(yahoo.timestampMillis)} мин\n" +
-                "Причина: ${yahoo.reason}\n\n" +
-                "POCKET: ${pocket.direction?.name ?: "NO SIGNAL"} · ${pocket.confidencePercent?.let { "$it%" } ?: "—"}\n" +
-                "Цена: ${validPrice(pocket.price)} · Время: ${formatMillis(pocket.timestampMillis)} · Возраст: ${sourceAge(pocket.timestampMillis)} мин\n" +
-                "Причина: ${pocket.reason}\n\n" +
-                (syncWarning ?: "Совмещение котировок проверено.") +
-                "\nСовпадение не гарантирует прибыль."
-        }
-    }
-
-    private fun synchronizationWarning(yahoo: SourceAnalysisResult, pocket: SourceAnalysisResult): String? {
-        if (!yahoo.available || !pocket.available || yahoo.timestampMillis <= 0 || pocket.timestampMillis <= 0) return null
-        val timeDeltaMinutes = kotlin.math.abs(yahoo.timestampMillis - pocket.timestampMillis) / 60_000
-        if (timeDeltaMinutes > 10) return "ИСТОЧНИКИ НЕ СИНХРОНИЗИРОВАНЫ — СРАВНЕНИЕ НЕДОСТОВЕРНО"
-        if (yahoo.price.isFinite() && pocket.price.isFinite() && yahoo.price > 0) {
-            val divergence = kotlin.math.abs(yahoo.price - pocket.price) / yahoo.price
-            if (divergence > 0.005) return "ОБНАРУЖЕНО РАСХОЖДЕНИЕ КОТИРОВОК"
-        }
-        return null
+        addHistory(
+            SignalHistoryItem(
+                atMillis = System.currentTimeMillis(),
+                symbol = instrument.displayName,
+                expirationLabel = expiration.second,
+                result = result.direction?.name ?: "НЕТ СИГНАЛА",
+                confidencePercent = result.confidencePercent,
+                direction = result.direction?.name ?: "",
+                price = result.price,
+                type = "CALCULATED",
+                outcome = if (result.direction == null) "NO_SIGNAL" else "PENDING",
+                isOtc = instrument.isOtc,
+                factors = result.reasons,
+            ),
+        )
     }
 
     private fun strategyConfig(): StrategyConfig {
@@ -559,6 +515,60 @@ class MainActivity : Activity() {
             useTrend = prefs.getBoolean("useTrend", false),
             useVolatility = prefs.getBoolean("useVolatility", false),
         )
+    }
+
+    private fun updateSignalCountdown() {
+        if (signalExpiresMillis <= 0) return
+        val now = if (pocketTimeSynced && serverTimeMillis() > 0) serverTimeMillis() else System.currentTimeMillis()
+        val remaining = signalExpiresMillis - now
+        val countdown = formatCountdown(remaining)
+
+        if (remaining <= 0 && !signalResultChecked) {
+            signalResultChecked = true
+            signalEndPrice = pocketLatestPrice
+            val resultText = if (signalEndPrice != null) {
+                "Расчётный результат: завершён по котировке ${validPrice(signalEndPrice ?: Double.NaN)}"
+            } else {
+                "Расчётный результат: не определён — котировка на окончании недоступна"
+            }
+            pocketResult.text = pocketResult.text.toString()
+                .replace(Regex("Обратный отсчёт:.*"), "Обратный отсчёт: $countdown")
+                .replace(Regex("Цена окончания:.*"), "Цена окончания: ${validPrice(signalEndPrice ?: Double.NaN)}")
+                .replace(Regex("Расчётный результат:.*"), resultText)
+        } else if (remaining > 0) {
+            pocketResult.text = pocketResult.text.toString()
+                .replace(Regex("Обратный отсчёт:.*"), "Обратный отсчёт: $countdown")
+        }
+    }
+
+    private fun formatCountdown(milliseconds: Long): String {
+        val totalSeconds = (milliseconds.coerceAtLeast(0) / 1000)
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        return if (hours > 0) "%02d:%02d:%02d".format(hours, minutes, seconds)
+        else "%02d:%02d".format(minutes, seconds)
+    }
+
+    private fun refreshDealStatus() {
+        executor.execute {
+            val result = try {
+                PocketPythonBridge.deals()
+            } catch (error: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", error.message ?: "Deal status unavailable")
+                }
+            }
+            handler.post {
+                if (!result.optBoolean("ok", false)) return@post
+                val openCount = result.optJSONArray("open")?.length() ?: 0
+                val closedCount = result.optJSONArray("closed")?.length() ?: 0
+                val pendingCount = result.optJSONArray("pending")?.length() ?: 0
+                syncStatus.text = syncStatus.text.toString() +
+                    "\nDEMO DEALS: open=$openCount, closed=$closedCount, pending=$pendingCount"
+            }
+        }
     }
 
     private fun formatSourceResult(source: String, pair: String, expiration: String, result: SourceAnalysisResult): String {
@@ -581,18 +591,39 @@ class MainActivity : Activity() {
         if (timestampMillis <= 0) "—"
         else SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(timestampMillis))
 
-    private fun addHistory(symbol: String, expiration: String, result: String, confidence: Int?) {
-        SignalHistoryStore.add(prefs, SignalHistoryItem(System.currentTimeMillis(), symbol, expiration, result, confidence))
+    private fun normalizeMillis(timestamp: Long): Long =
+        if (timestamp in 1_000_000_000_000..Long.MAX_VALUE) timestamp else timestamp * 1000
+
+    private fun pocketLatestTimestampMillis(): Long = normalizeMillis(pocketLatestTimestamp)
+
+    private fun serverTimeMillis(): Long =
+        if (pocketServerTimestamp <= 0) 0L else normalizeMillis(pocketServerTimestamp)
+
+    private fun addHistory(item: SignalHistoryItem) {
+        SignalHistoryStore.add(prefs, item)
         historyView.text = formatHistory()
     }
 
     private fun formatHistory(): String {
         val items = SignalHistoryStore.load(prefs)
         if (items.isEmpty()) return "Сигналов пока нет"
+        val buyCount = items.count { it.direction == "CALL" }
+        val sellCount = items.count { it.direction == "PUT" }
+        val calculated = items.count { it.type == "CALCULATED" }
+        val confirmed = items.count { it.type == "DEMO_CONFIRMED" }
+        val wins = items.count { it.outcome == "WIN" }
+        val losses = items.count { it.outcome == "LOSS" }
+        val otcCount = items.count { it.isOtc }
+        val resolved = wins + losses
+        val successPercent = if (resolved > 0) wins * 100 / resolved else null
+        val stats = "Статистика: всего=${items.size}, BUY=$buyCount, SELL=$sellCount, " +
+            "WIN=$wins, LOSS=$losses, успех=${successPercent?.let { "$it%" } ?: "—"}, " +
+            "OTC=$otcCount, расчётные=$calculated, подтвержденные=$confirmed"
         val formatter = SimpleDateFormat("MM-dd HH:mm", Locale.US)
-        return items.joinToString("\n") {
+        val lines = items.joinToString("\n") {
             val confidence = it.confidencePercent?.let { value -> " · $value%" } ?: ""
             "${formatter.format(Date(it.atMillis))} · ${it.symbol} · ${it.expirationLabel} · ${it.result}$confidence"
         }
+        return "$stats\n$lines"
     }
 }
