@@ -27,4 +27,31 @@ class SignalEngineTest {
         // The assertion checks deterministic no-signal behavior for this neutral/ambiguous setup.
         assertNull(SignalEngine.detectSignal("TEST_otc", candles, cfg))
     }
+
+    @Test fun disabledLevelsDoNotIncreaseMinimumCandleRequirement() {
+        val candles = (0..14).map { i ->
+            val close = 100.0 - i
+            Candle(i.toLong(), close, close + 0.1, close - 0.1, close)
+        }
+        val cfg = StrategyConfig(
+            levelLookback = 60,
+            useLevels = false,
+            usePriceAction = false,
+            useRsi = true,
+            useTrend = false,
+            useVolatility = false,
+        )
+        val signal = SignalEngine.detectSignal("TEST_otc", candles, cfg)
+        assertNotNull(signal)
+        assertEquals(Direction.CALL, signal!!.direction)
+    }
+
+    @Test fun parsesAndRejectsOhlcInput() {
+        val parsed = SignalEngine.parseCandles("100,101,99,100.5\n101,102,100,101.5").getOrThrow()
+        assertEquals(2, parsed.size)
+        assertEquals(100.5, parsed[0].close, 0.0)
+
+        val invalid = SignalEngine.parseCandles("100,99,99,100")
+        assertTrue(invalid.isFailure)
+    }
 }

@@ -1,9 +1,12 @@
 package com.tradematrix.ai
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
-import android.view.Gravity
 import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -13,6 +16,9 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("strategy", MODE_PRIVATE) }
     private val status by lazy { TextView(this) }
+    private val assetInput by lazy { EditText(this) }
+    private val candleInput by lazy { EditText(this) }
+    private val factorsInput by lazy { EditText(this) }
     private val switches = linkedMapOf(
         "useLevels" to "Support / resistance",
         "usePriceAction" to "Price Action",
@@ -29,32 +35,105 @@ class MainActivity : Activity() {
         scroll.addView(content)
         content.addView(TextView(this).apply { text = "Trade Matrix AI"; textSize = 28f })
         content.addView(TextView(this).apply {
-            text = "PocketOption signal analysis · Android"
+            text = "Local OHLC signal analysis · Android"
             textSize = 15f; setPadding(0, 4, 0, 20)
         })
         content.addView(status.apply {
-            textSize = 16f; text = "Connection: not configured\nNo live quotes or signals are being received."
+            textSize = 16f
+            text = "PocketOption: no broker API configured\nNo live quotes or signals are being received."
             setPadding(14, 14, 14, 14)
         })
         content.addView(TextView(this).apply {
-            text = "Strategy factors (saved on this device)"; textSize = 20f; setPadding(0, 22, 0, 8)
+            text = "Market data"; textSize = 20f; setPadding(0, 22, 0, 8)
+        })
+        content.addView(assetInput.apply {
+            hint = "Asset code"
+            setText(prefs.getString("assetCode", "MANUAL"))
+            setPadding(0, 10, 0, 10)
+        })
+        content.addView(candleInput.apply {
+            hint = "OHLC rows: open,high,low,close"
+            setText(prefs.getString("ohlcText", ""))
+            minLines = 4
+            setSingleLine(false)
+            setPadding(0, 10, 0, 10)
+        })
+        content.addView(TextView(this).apply {
+            text = "Strategy factors"; textSize = 20f; setPadding(0, 22, 0, 8)
         })
         switches.forEach { (key, label) ->
             content.addView(Switch(this).apply {
                 text = label
-                isChecked = prefs.getBoolean(key, when (key) { "useLevels", "usePriceAction", "useRsi" -> true; else -> false })
+                isChecked = prefs.getBoolean(
+                    key,
+                    when (key) { "useLevels", "usePriceAction", "useRsi" -> true; else -> false },
+                )
                 setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply() }
             })
         }
-        content.addView(TextView(this).apply {
-            text = "Original defaults: timeframe 60s · buffer 120 · levels lookback 60 · RSI 14 · minimum factors 1 · cooldown 60s."
-            textSize = 14f; setPadding(0, 18, 0, 14)
+        content.addView(factorsInput.apply {
+            hint = "Minimum agreeing factors (1-5)"
+            setText(prefs.getInt("minFactors", 1).toString())
+            setPadding(0, 10, 0, 10)
         })
         content.addView(TextView(this).apply {
-            text = "Live PocketOption connection, complete OTC catalog, candle history, adjustable numeric parameters, signal feed and background monitoring are not yet integrated. This build does not use simulated quotes."
-            textSize = 14f; setPadding(0, 8, 0, 20)
+            text = "Enter one complete closed candle per line. CSV delimiters can be comma, semicolon or pipe."
+            textSize = 14f
+            setPadding(0, 12, 0, 12)
+        })
+        content.addView(Button(this).apply {
+            text = "Analyze supplied candles"
+            setOnClickListener { analyzeCandles() }
+        })
+        content.addView(Button(this).apply {
+            text = "Open official Pocket Option website"
+            setOnClickListener {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/")))
+            }
         })
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
+    }
+
+    private fun analyzeCandles() {
+        val assetCode = assetInput.text.toString().trim()
+        if (assetCode.isEmpty()) {
+            Toast.makeText(this, "Enter an asset code", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val minFactors = factorsInput.text.toString().toIntOrNull()?.coerceIn(1, 5)
+        if (minFactors == null) {
+            Toast.makeText(this, "Minimum factors must be a number from 1 to 5", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val parseResult = SignalEngine.parseCandles(candleInput.text.toString())
+        val candles = parseResult.getOrElse {
+            status.text = "Input error: ${it.message}"
+            Toast.makeText(this, it.message, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val cfg = StrategyConfig(
+            minFactors = minFactors,
+            useLevels = prefs.getBoolean("useLevels", true),
+            usePriceAction = prefs.getBoolean("usePriceAction", true),
+            useRsi = prefs.getBoolean("useRsi", true),
+            useTrend = prefs.getBoolean("useTrend", false),
+            useVolatility = prefs.getBoolean("useVolatility", false),
+        )
+        prefs.edit()
+            .putString("assetCode", assetCode)
+            .putString("ohlcText", candleInput.text.toString())
+            .putInt("minFactors", minFactors)
+            .apply()
+
+        val signal = SignalEngine.detectSignal(assetCode, candles, cfg)
+        status.text = if (signal == null) {
+            "No qualifying signal\nAsset: $assetCode · Candles: ${candles.size}"
+        } else {
+            "Signal: ${signal.direction}\nAsset: $assetCode\nReasons:\n${signal.reasons.joinToString("\n")}"
+        }
     }
 }

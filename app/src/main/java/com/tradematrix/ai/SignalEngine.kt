@@ -28,6 +28,28 @@ data class TradeSignal(val assetCode: String, val direction: Direction, val cand
 enum class Direction { CALL, PUT }
 
 object SignalEngine {
+    fun parseCandles(text: String): Result<List<Candle>> {
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return Result.failure(IllegalArgumentException("Enter at least two OHLC rows"))
+        val candles = mutableListOf<Candle>()
+        for ((index, line) in lines.withIndex()) {
+            val values = line.split(',', ';', '|').map { it.trim() }
+            if (values.size != 4) {
+                return Result.failure(IllegalArgumentException("Row ${index + 1}: expected open,high,low,close"))
+            }
+            val numbers = values.mapNotNull { it.toDoubleOrNull() }
+            if (numbers.size != 4 || numbers.any { !it.isFinite() || it <= 0.0 }) {
+                return Result.failure(IllegalArgumentException("Row ${index + 1}: values must be positive numbers"))
+            }
+            val (open, high, low, close) = numbers
+            if (high < maxOf(open, close) || low > minOf(open, close)) {
+                return Result.failure(IllegalArgumentException("Row ${index + 1}: high/low are inconsistent"))
+            }
+            candles += Candle(index.toLong(), open, high, low, close)
+        }
+        return Result.success(candles)
+    }
+
     fun candleForTick(current: Candle?, price: Double, timestampSeconds: Long, timeframeSeconds: Int): Pair<Candle?, Candle> {
         require(price > 0.0 && timeframeSeconds > 0)
         val bucket = timestampSeconds / timeframeSeconds
@@ -75,7 +97,12 @@ object SignalEngine {
     }
 
     fun detectSignal(assetCode: String, candles: List<Candle>, cfg: StrategyConfig): TradeSignal? {
-        val minRequired = max(max(cfg.levelLookback, 20), if (cfg.useRsi) cfg.rsiPeriod + 1 else 0)
+        val minRequired = buildList {
+            add(2)
+            if (cfg.useLevels) add(cfg.levelLookback.coerceAtLeast(20))
+            if (cfg.useRsi) add(cfg.rsiPeriod + 1)
+            if (cfg.useTrend || cfg.useVolatility) add(11)
+        }.max()
         if (candles.size < minRequired || candles.size < 2) return null
         val last = candles.last(); val prev = candles[candles.lastIndex - 1]
         val bull = mutableListOf<String>(); val bear = mutableListOf<String>()

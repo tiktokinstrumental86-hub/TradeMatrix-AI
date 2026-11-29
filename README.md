@@ -2,6 +2,12 @@
 
 Android project scaffold and initial Kotlin port of the analysis rules from the public `artyomkap/PocketOptionBot` source. The upstream repository is not modified.
 
+## Pocket Option integration status
+
+The app does not claim or emulate a broker connection. No public official Pocket Option trading API or official Android SDK is integrated. The app only opens the official Pocket Option website and performs local analysis of user-supplied, closed OHLC candles. It does not receive live quotes, execute trades, authenticate accounts or access a broker session.
+
+Use of `https://pocketoption.com/` is limited to opening the official website from the device browser.
+
 ## Current implementation status
 
 - Native Android application shell, branded **Trade Matrix AI**.
@@ -17,7 +23,23 @@ The strategy defaults and thresholds are modeled from the upstream source, but n
 
 ## Build
 
-Open this directory in Android Studio (AGP 8.7.3, Kotlin 2.0.21, JDK 17; Android SDK 35), sync Gradle and run `:app:testDebugUnitTest` and `:app:assembleDebug`. No APK has been built or device-tested in this task environment.
+Open this directory in Android Studio (AGP 8.7.3, Kotlin 2.0.21, JDK 17; Android SDK 35), sync Gradle and run `:app:testDebugUnitTest` and `:app:assembleDebug`.
+
+Command-line builds use the included Gradle Wrapper:
+
+```bash
+JAVA_HOME=/path/to/jdk-17 ./gradlew test
+JAVA_HOME=/path/to/jdk-17 ./gradlew :app:assembleDebug
+```
+
+## Verified build
+
+- Unit tests: passed.
+- Android lint: passed.
+- Debug APK: built and APK Signature v2 verified.
+- Release variant: built successfully as an unsigned APK.
+- Release signing: not performed because no release keystore or signing credentials are present in the repository or environment.
+- Device launch test: no Android device or emulator is attached in this build environment.
 
 ## Upstream
 
