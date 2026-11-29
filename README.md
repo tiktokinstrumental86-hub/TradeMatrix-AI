@@ -1,10 +1,12 @@
 # Trade Matrix AI
 
-Android project scaffold and initial Kotlin port of the analysis rules from the public `artyomkap/PocketOptionBot` source. The upstream repository is not modified.
+Android application TradeMatrix-AI v1.3.0. It includes automatic Yahoo Finance polling and a separate, strictly gated Pocket Option account workflow.
 
 ## Pocket Option integration status
 
 The app does not claim or emulate an authenticated broker session. No public official Pocket Option trading API or official Android SDK is integrated. The app opens the official website for manual account login, but the Android app does not receive browser cookies or credentials.
+
+The **Я ПОДКЛЮЧИЛСЯ** action checks for an app-managed authorized session obtained through a supported official mechanism. It does not infer authorization from the fact that a browser was opened, and it does not accept or store a password. Without a verified server response containing the account ID, the app reports authentication as failed and does not start an authenticated Pocket Option WebSocket.
 
 The alternative market-data source is the public Yahoo Chart JSON endpoint. It supplies real 1-minute OHLC history for the listed major FX pairs. It is not a Pocket Option broker feed and OTC pairs are not claimed or listed.
 
@@ -12,7 +14,8 @@ Use of `https://pocketoption.com/` is limited to opening the official website fr
 
 ## Market-data workflow
 
-- The "ПОДКЛЮЧИТЬ POCKET OPTION" button opens the official website and then checks the public market-data source.
+- The "ПОДКЛЮЧИТЬ POCKET OPTION" button opens the official website.
+- The "Я ПОДКЛЮЧИЛСЯ" button starts the server/account verification and never claims success from local state.
 - The app automatically downloads and validates OHLC history; OHLC manual entry is not in the main UI.
 - Available pairs: EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, NZD/USD.
 - Available expirations: 1, 2, 3, 5 and 10 minutes. A 30-second option is omitted because the verified source supplies 1-minute candles rather than verified 30-second candles.
@@ -33,9 +36,9 @@ Yahoo Finance remains an explicit fallback source. It is never represented as Po
 
 1. Press **ПОДКЛЮЧИТЬ POCKET OPTION** to open the official website in the device browser.
 2. Log in there manually. The Android app does not request or store account passwords.
-3. Enter a supported real OHLC data source manually until an official or documented Pocket Option market-data integration is available.
-4. Enter the asset code and expiration time.
-5. Press **ПОЛУЧИТЬ СИГНАЛ** to analyze closed candles.
+3. Return to the app and press **Я ПОДКЛЮЧИЛСЯ**.
+4. The app requires a verified server response, account ID and subsequent real ticks before showing Pocket Option as the source.
+5. Choose the expiration and press **ПОЛУЧИТЬ СИГНАЛ** to analyze real source candles.
 
 The app has no BUY/SELL controls, order API or background trade execution.
 
@@ -65,12 +68,28 @@ JAVA_HOME=/path/to/jdk-17 ./gradlew :app:assembleDebug
 
 ## Verified build
 
+- Version: 1.3.0.
 - Unit tests: passed.
 - Android lint: passed.
-- Debug APK: built and APK Signature v2 verified.
-- Release variant: built successfully as an unsigned APK.
-- Release signing: not performed because no release keystore or signing credentials are present in the repository or environment.
+- Debug APK: built and signature verification is reported below.
+- Release variant: built successfully. It is unsigned unless a release keystore is supplied.
+- Release signing: not performed because no release keystore or signing credentials are present in the repository/environment.
 - Device launch test: no Android device or emulator is attached in this build environment.
+
+## Live Yahoo Finance check (2026-11-29)
+
+- Endpoint: `https://query2.finance.yahoo.com/v8/finance/chart/EURUSD=X?interval=1m&range=1d`
+- HTTP: 200
+- OHLC candles: live 1-minute history received; the response contains usable OHLC rows and a server `regularMarketTime`.
+- App polling: every 60 seconds, explicitly labeled as periodic polling rather than a WebSocket stream.
+- Freshness: the app compares server timestamp/last candle age against a five-minute threshold and rejects stale signals.
+
+## Live Pocket Option check (2026-11-29)
+
+- External browser: official Pocket Option website can be opened; no password or cookie is requested by the app.
+- DNS/TLS/handshake: `api.pocketoption.com` did not resolve in the build environment, and the official website request timed out in this environment.
+- Account ID: not obtained because no confirmed Pocket Option server response/session was available.
+- WebSocket: not authenticated, not claimed as connected, and no Pocket Option quotes are shown.
 
 ## Upstream
 

@@ -75,7 +75,8 @@ object MarketDataRepository {
             val meta = result.optJSONObject("meta")
             val current = meta?.optDouble("regularMarketPrice", Double.NaN)?.takeIf { it.isFinite() && it > 0 }
                 ?: candles.last().close
-            val timestampMillis = candles.last().startBucket * 1000
+            val metaTimestamp = meta?.optLong("regularMarketTime", 0L)?.takeIf { it > 0 } ?: 0L
+            val timestampMillis = if (metaTimestamp > 0) metaTimestamp * 1000 else candles.last().startBucket * 1000
             return Result.success(MarketSnapshot(
                 instrument.displayName,
                 instrument.displayName,

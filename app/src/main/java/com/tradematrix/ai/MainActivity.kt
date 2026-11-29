@@ -28,6 +28,7 @@ class MainActivity : Activity() {
     private val result by lazy { TextView(this) }
     private val history by lazy { TextView(this) }
     private val dataSource by lazy { TextView(this) }
+    private val pocketAccountStatus by lazy { TextView(this) }
     private lateinit var pairSpinner: Spinner
     private lateinit var expirationSpinner: Spinner
     private val executor = Executors.newSingleThreadExecutor()
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
     private var pocketLatestTimestamp: Long = 0
     private lateinit var pocketClient: PocketWebSocketClient
     private var pocketState = PocketConnectionState.DISCONNECTED
+    private var pocketAccountId: String? = null
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
@@ -80,17 +82,36 @@ class MainActivity : Activity() {
             text = "ПОДКЛЮЧИТЬ POCKET OPTION"
             setOnClickListener {
                 pendingBrowserCheck = true
-                pocketState = PocketConnectionState.CONNECTING
-                status.text = "ПОДКЛЮЧЕНИЕ\nЗапуск проверки WebSocket Pocket Option…"
-                val instrument = MarketDataRepository.instruments[pairSpinner.selectedItemPosition]
-                pocketClient.connect(instrument.displayName)
+                pocketState = PocketConnectionState.DISCONNECTED
+                pocketAccountStatus.text = "POCKET OPTION ACCOUNT\nСтатус авторизации: ОЖИДАЕТ ПОДТВЕРЖДЕНИЯ\n" +
+                    "ID аккаунта: не получен\nСтатус WebSocket: не подключён\nКотировки: не получены\n" +
+                    "Время последней проверки: —"
+                status.text = "РУЧНАЯ АВТОРИЗАЦИЯ\nОткрыт официальный сайт Pocket Option. Войдите самостоятельно и вернитесь."
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/")))
             }
+        })
+        content.addView(Button(this).apply {
+            text = "Я ПОДКЛЮЧИЛСЯ"
+            setOnClickListener { verifyPocketAccount() }
+        })
+        content.addView(pocketAccountStatus.apply {
+            text = "POCKET OPTION ACCOUNT\nСтатус авторизации: не проверен\nID аккаунта: не получен\n" +
+                "Статус WebSocket: не подключён\nСтатус получения котировок: не получено\nВремя последней проверки: —"
+            textSize = 13f
+            setPadding(14, 12, 14, 12)
         })
         content.addView(dataSource.apply {
             text = "Источник данных: YAHOO FINANCE"
             textSize = 14f
             setPadding(0, 8, 0, 8)
+        })
+        content.addView(Button(this).apply {
+            text = "ИСПОЛЬЗОВАТЬ YAHOO FINANCE"
+            setOnClickListener {
+                activeSource = "YAHOO FINANCE"
+                dataSource.text = "Источник данных: YAHOO FINANCE"
+                refreshMarketData(showErrors = true)
+            }
         })
         content.addView(TextView(this).apply {
             text = "Валютная пара"; textSize = 18f; setPadding(0, 18, 0, 6)
@@ -154,19 +175,29 @@ class MainActivity : Activity() {
             override fun onState(state: PocketConnectionState, detail: String) {
                 handler.post {
                     pocketState = state
-                    dataSource.text = "Источник данных: POCKET OPTION"
-                    status.text = when (state) {
-                        PocketConnectionState.CONNECTING -> "ПОДКЛЮЧЕНИЕ\n$detail"
-                        PocketConnectionState.CONNECTED -> "ПОДКЛЮЧЕНО\nОжидание подтвержденного потока котировок…"
-                        PocketConnectionState.RECEIVING_QUOTES -> "ПОЛУЧЕНИЕ КОТИРОВОК\n$detail"
-                        PocketConnectionState.RECONNECTING -> "ПЕРЕПОДКЛЮЧЕНИЕ\n$detail"
-                        PocketConnectionState.ERROR -> "ОШИБКА ПОДКЛЮЧЕНИЯ\n$detail"
-                        PocketConnectionState.DISCONNECTED -> "ПОТОК ДАННЫХ ОТКЛЮЧЕН"
+                    val formattedCheck = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                        .format(Date(System.currentTimeMillis()))
+                    val wsStatus = when (state) {
+                        PocketConnectionState.CONNECTING -> "ПОДКЛЮЧЕНИЕ WEBSOCKET"
+                        PocketConnectionState.CONNECTED -> "WEBSOCKET ПОДКЛЮЧЁН"
+                        PocketConnectionState.RECEIVING_QUOTES -> "ПОЛУЧЕНИЕ КОТИРОВОК"
+                        PocketConnectionState.RECONNECTING -> "ПЕРЕПОДКЛЮЧЕНИЕ"
+                        PocketConnectionState.ERROR -> "ОШИБКА ПОДКЛЮЧЕНИЯ"
+                        PocketConnectionState.DISCONNECTED -> "не подключён"
                     }
+                    pocketAccountStatus.text = "POCKET OPTION ACCOUNT\nСтатус авторизации: " +
+                        (if (pocketAccountId != null) "АККАУНТ ПОДТВЕРЖДЁН" else "не подтверждён") +
+                        "\nID аккаунта: ${pocketAccountId ?: "не получен"}" +
+                        "\nСтатус WebSocket: $wsStatus" +
+                        "\nСтатус получения котировок: " +
+                        (if (pocketLatestTimestamp > 0) "получено" else "не получено") +
+                        "\nВремя последней проверки: $formattedCheck" +
+                        "\nПроверка: $detail"
                     if (state == PocketConnectionState.ERROR) {
                         activeSource = "YAHOO FINANCE"
                         dataSource.text = "Источник данных: YAHOO FINANCE — резервный"
                     }
+                    status.text = "POCKET OPTION\n$wsStatus\n$detail"
                 }
             }
 
@@ -204,6 +235,9 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         pendingBrowserCheck = false
+        if (::pairSpinner.isInitialized && activeSource == "YAHOO FINANCE") {
+            refreshMarketData(showErrors = false)
+        }
     }
 
     override fun onDestroy() {
@@ -211,6 +245,38 @@ class MainActivity : Activity() {
         if (this::pocketClient.isInitialized) pocketClient.disconnect()
         executor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun verifyPocketAccount() {
+        val checkedAt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            .format(Date(System.currentTimeMillis()))
+        pocketState = PocketConnectionState.DISCONNECTED
+        pocketAccountId = null
+        pocketAccountStatus.text = "POCKET OPTION ACCOUNT\nСтатус авторизации: ПРОВЕРКА АККАУНТА\n" +
+            "ID аккаунта: получение\nСтатус WebSocket: не подключён\n" +
+            "Статус получения котировок: не получено\nВремя последней проверки: $checkedAt"
+        status.text = "ПРОВЕРКА АККАУНТА\nПроверяется подтверждённый серверный ответ Pocket Option…"
+
+        val verification = PocketAccountVerifier.verify()
+        handler.post {
+            verification.fold(
+                onSuccess = { session ->
+                    pocketAccountId = session.accountId
+                    pocketAccountStatus.text = "POCKET OPTION ACCOUNT\nСтатус авторизации: АККАУНТ ПОДТВЕРЖДЁН\n" +
+                        "ID аккаунта: ${session.accountId}\nСтатус WebSocket: ПОДКЛЮЧЕНИЕ WEBSOCKET\n" +
+                        "Статус получения котировок: ожидание\nВремя последней проверки: $checkedAt"
+                    status.text = "ID АККАУНТА ПОЛУЧЕН\nПодключение авторизованного WebSocket неофициального канала…"
+                    pocketClient.connect(MarketDataRepository.instruments[pairSpinner.selectedItemPosition].displayName)
+                },
+                onFailure = { error ->
+                    pocketAccountStatus.text = "POCKET OPTION ACCOUNT\nСтатус авторизации: НЕ ПОДТВЕРЖДЕН\n" +
+                        "ID аккаунта: не получен\nСтатус WebSocket: не подключён\n" +
+                        "Статус получения котировок: не получено\nВремя последней проверки: $checkedAt\n" +
+                        "Причина: ${error.message}"
+                    status.text = "ОШИБКА ПОДКЛЮЧЕНИЯ\n${error.message}"
+                },
+            )
+        }
     }
 
     private fun refreshMarketData(showErrors: Boolean) {
@@ -224,7 +290,8 @@ class MainActivity : Activity() {
                         marketConnected = true
                         prefs.edit().putInt("selectedPair", pairSpinner.selectedItemPosition).apply()
                         updateMarketFields(newSnapshot)
-                        status.text = "ПОДКЛЮЧЕНО\nИсточник рыночных данных: публичный Yahoo Chart\n" +
+                        status.text = "YAHOO FINANCE\nПериодическое обновление каждые 60 секунд\n" +
+                            "Постоянный WebSocket-поток не используется. Возможна задержка источника.\n" +
                             "Это не авторизованный Pocket Option broker feed."
                     },
                     onFailure = { error ->

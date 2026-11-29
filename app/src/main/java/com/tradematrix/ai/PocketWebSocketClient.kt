@@ -32,6 +32,20 @@ interface PocketConnectionListener {
     fun onTick(tick: PocketTick)
 }
 
+data class PocketAccountSession(
+    val accountId: String,
+    val sessionId: String,
+)
+
+object PocketAccountVerifier {
+    fun verify(): Result<PocketAccountSession> = Result.failure(
+        IllegalStateException(
+            "Передача авторизованной сессии браузера в Android-приложение не поддерживается. " +
+                "Pocket Option не предоставляет подтверждённый официальный OAuth-механизм для этой интеграции."
+        )
+    )
+}
+
 class PocketWebSocketClient(
     private val listener: PocketConnectionListener,
     private val sessionId: String? = null,
