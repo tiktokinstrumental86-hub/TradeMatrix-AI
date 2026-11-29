@@ -84,6 +84,8 @@ JAVA_HOME=/path/to/jdk-17 ./gradlew :app:assembleDebug
 - App polling: every 60 seconds, explicitly labeled as periodic polling rather than a WebSocket stream.
 - Freshness: the app compares server timestamp/last candle age against a five-minute threshold and rejects stale signals.
 
+The live check on this date encountered stale Sunday/market-closed Yahoo data (the latest usable OHLC timestamp was older than five minutes). This correctly blocks signal generation instead of presenting delayed quotes as real-time.
+
 ## Live Pocket Option check (2026-11-29)
 
 - External browser: official Pocket Option website can be opened; no password or cookie is requested by the app.
