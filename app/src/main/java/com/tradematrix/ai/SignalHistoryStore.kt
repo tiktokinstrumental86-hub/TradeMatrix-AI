@@ -17,6 +17,14 @@ object SignalHistoryStore {
                 row.optString("expiration"),
                 row.optString("result"),
                 row.opt("confidence").takeIf { it is Number }?.toString()?.toIntOrNull(),
+                row.optString("direction"),
+                row.optDouble("price", Double.NaN),
+                row.optString("type", "CALCULATED"),
+                row.optString("outcome", "PENDING"),
+                row.optBoolean("isOtc", false),
+                row.optJSONArray("factors")?.let { array ->
+                    buildList { for (i in 0 until array.length()) add(array.optString(i)) }
+                } ?: emptyList(),
             )
         }
         return items
@@ -32,6 +40,12 @@ object SignalHistoryStore {
                 put("expiration", it.expirationLabel)
                 put("result", it.result)
                 put("confidence", it.confidencePercent ?: JSONObject.NULL)
+                put("direction", it.direction)
+                put("price", if (it.price.isFinite()) it.price else JSONObject.NULL)
+                put("type", it.type)
+                put("outcome", it.outcome)
+                put("isOtc", it.isOtc)
+                put("factors", JSONArray(it.factors))
             })
         }
         prefs.edit().putString("signalHistory", array.toString()).apply()

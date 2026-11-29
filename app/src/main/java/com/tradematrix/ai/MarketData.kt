@@ -14,4 +14,10 @@ data class SignalHistoryItem(
     val expirationLabel: String,
     val result: String,
     val confidencePercent: Int?,
+    val direction: String = "",
+    val price: Double = Double.NaN,
+    val type: String = "CALCULATED",
+    val outcome: String = "PENDING",
+    val isOtc: Boolean = false,
+    val factors: List<String> = emptyList(),
 )

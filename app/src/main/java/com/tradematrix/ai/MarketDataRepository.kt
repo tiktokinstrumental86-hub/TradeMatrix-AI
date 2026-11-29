@@ -5,7 +5,13 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object MarketDataRepository {
-    data class Instrument(val displayName: String, val yahooSymbol: String)
+    data class Instrument(val displayName: String, val yahooSymbol: String) {
+        val symbol: String
+            get() = yahooSymbol.removeSuffix("=X")
+
+        val isOtc: Boolean
+            get() = false
+    }
 
     val instruments = listOf(
         Instrument("EUR/USD", "EURUSD=X"),
