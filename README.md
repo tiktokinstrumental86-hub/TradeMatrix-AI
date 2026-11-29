@@ -8,16 +8,26 @@ The app does not claim or emulate a broker connection. No public official Pocket
 
 Use of `https://pocketoption.com/` is limited to opening the official website from the device browser.
 
+## Manual workflow
+
+1. Press **ПОДКЛЮЧИТЬ POCKET OPTION** to open the official website in the device browser.
+2. Log in there manually. The Android app does not request or store account passwords.
+3. Enter a supported real OHLC data source manually until an official or documented Pocket Option market-data integration is available.
+4. Enter the asset code and expiration time.
+5. Press **ПОЛУЧИТЬ СИГНАЛ** to analyze closed candles.
+
+The app has no BUY/SELL controls, order API or background trade execution.
+
 ## Current implementation status
 
 - Native Android application shell, branded **Trade Matrix AI**.
 - Local persistence of the five original analysis-factor switches.
 - Kotlin analysis core for candle aggregation, support/resistance, pin-bars, engulfing, RSI, trend, volatility and CALL/PUT conflict/minimum-factor gating.
-- Unit tests for candle aggregation, RSI and conflict handling.
+- Unit tests for candle aggregation, RSI, OHLC validation, confidence and conflict handling.
 
 ## Not yet implemented or verified
 
-This is not yet a full PocketOption client or a release-ready trading application. The original source relies on the third-party `pocket-option==0.1.5` Python client, Socket.IO authentication/session handling, a runtime OTC enum and SQLite-backed settings/history. Those pieces have not been ported or integrated here. Consequently this app currently has **no broker connection, no real-time quotes, no OTC catalog feed, no generated live signals, no background worker, and no APK/Release link**. It intentionally does not claim successful authentication and does not fabricate quotes. Numeric settings and the complete original control panel are also not yet exposed in the Android UI.
+This is not a full PocketOption client. The original source relies on the third-party `pocket-option==0.1.5` Python client, Socket.IO authentication/session handling, a runtime OTC enum and SQLite-backed settings/history. Those pieces have not been ported or integrated here. Consequently the app currently has **no verified broker connection, no real-time Pocket Option quotes, no OTC catalog feed and no background worker**. It intentionally does not claim successful authentication or fabricate quotes.
 
 The strategy defaults and thresholds are modeled from the upstream source, but numerical behavior should be validated against the original implementation with a test corpus before claiming exact equivalence. In particular, the upstream README describes Wilder-smoothed RSI while the checked-in Python code computes a simple average over the configured period; this initial Kotlin implementation follows the actual Python implementation.
 

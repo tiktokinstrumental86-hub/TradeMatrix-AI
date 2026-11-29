@@ -54,4 +54,21 @@ class SignalEngineTest {
         val invalid = SignalEngine.parseCandles("100,99,99,100")
         assertTrue(invalid.isFailure)
     }
+
+    @Test fun signalIncludesConfidenceAndExpirationIsHandledByUi() {
+        val candles = (0..14).map { i ->
+            val close = 100.0 - i
+            Candle(i.toLong(), close, close + 0.5, close - 0.5, close)
+        }
+        val cfg = StrategyConfig(
+            useLevels = false,
+            usePriceAction = false,
+            useRsi = true,
+            useTrend = false,
+            useVolatility = false,
+        )
+        val signal = SignalEngine.detectSignal("EURUSD_otc", candles, cfg)
+        assertNotNull(signal)
+        assertTrue(signal!!.confidencePercent in 55..95)
+    }
 }

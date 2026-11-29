@@ -19,6 +19,7 @@ class MainActivity : Activity() {
     private val assetInput by lazy { EditText(this) }
     private val candleInput by lazy { EditText(this) }
     private val factorsInput by lazy { EditText(this) }
+    private val expirationInput by lazy { EditText(this) }
     private val switches = linkedMapOf(
         "useLevels" to "Support / resistance",
         "usePriceAction" to "Price Action",
@@ -40,8 +41,16 @@ class MainActivity : Activity() {
         })
         content.addView(status.apply {
             textSize = 16f
-            text = "PocketOption: no broker API configured\nNo live quotes or signals are being received."
+            text = "POCKET OPTION: НЕ ПОДКЛЮЧЕНА\nНет подтвержденного официального API или live market-data feed."
             setPadding(14, 14, 14, 14)
+        })
+        content.addView(Button(this).apply {
+            text = "ПОДКЛЮЧИТЬ POCKET OPTION"
+            setOnClickListener {
+                status.text = "POCKET OPTION: ОЖИДАЕТСЯ РУЧНАЯ АВТОРИЗАЦИЯ\n" +
+                    "Открыт официальный сайт. Приложение не запрашивает пароли и не подтверждает подключение до получения поддерживаемого market-data feed."
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/")))
+            }
         })
         content.addView(TextView(this).apply {
             text = "Market data"; textSize = 20f; setPadding(0, 22, 0, 8)
@@ -49,6 +58,11 @@ class MainActivity : Activity() {
         content.addView(assetInput.apply {
             hint = "Asset code"
             setText(prefs.getString("assetCode", "MANUAL"))
+            setPadding(0, 10, 0, 10)
+        })
+        content.addView(expirationInput.apply {
+            hint = "Время экспирации"
+            setText(prefs.getString("expiration", "60 seconds"))
             setPadding(0, 10, 0, 10)
         })
         content.addView(candleInput.apply {
@@ -77,19 +91,13 @@ class MainActivity : Activity() {
             setPadding(0, 10, 0, 10)
         })
         content.addView(TextView(this).apply {
-            text = "Enter one complete closed candle per line. CSV delimiters can be comma, semicolon or pipe."
+            text = "Введите закрытые свечи вручную. Live-данные не имитируются."
             textSize = 14f
             setPadding(0, 12, 0, 12)
         })
         content.addView(Button(this).apply {
-            text = "Analyze supplied candles"
+            text = "ПОЛУЧИТЬ СИГНАЛ"
             setOnClickListener { analyzeCandles() }
-        })
-        content.addView(Button(this).apply {
-            text = "Open official Pocket Option website"
-            setOnClickListener {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/")))
-            }
         })
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
@@ -99,6 +107,11 @@ class MainActivity : Activity() {
         val assetCode = assetInput.text.toString().trim()
         if (assetCode.isEmpty()) {
             Toast.makeText(this, "Enter an asset code", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val expiration = expirationInput.text.toString().trim()
+        if (expiration.isEmpty()) {
+            Toast.makeText(this, "Enter expiration time", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -126,14 +139,15 @@ class MainActivity : Activity() {
         prefs.edit()
             .putString("assetCode", assetCode)
             .putString("ohlcText", candleInput.text.toString())
+            .putString("expiration", expiration)
             .putInt("minFactors", minFactors)
             .apply()
 
         val signal = SignalEngine.detectSignal(assetCode, candles, cfg)
         status.text = if (signal == null) {
-            "No qualifying signal\nAsset: $assetCode · Candles: ${candles.size}"
+            "НЕТ КАЧЕСТВЕННОГО СИГНАЛА\nВалютная пара: $assetCode\nЭкспирация: $expiration\nСвечей проанализировано: ${candles.size}"
         } else {
-            "Signal: ${signal.direction}\nAsset: $assetCode\nReasons:\n${signal.reasons.joinToString("\n")}"
+            "Сигнал: ${signal.direction}\nВалютная пара: $assetCode\nЭкспирация: $expiration\nУверенность: ${signal.confidencePercent}%\nПричины:\n${signal.reasons.joinToString("\n")}"
         }
     }
 }

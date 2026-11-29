@@ -24,7 +24,13 @@ data class StrategyConfig(
     val useVolatility: Boolean = false,
 )
 
-data class TradeSignal(val assetCode: String, val direction: Direction, val candle: Candle, val reasons: List<String>)
+data class TradeSignal(
+    val assetCode: String,
+    val direction: Direction,
+    val candle: Candle,
+    val reasons: List<String>,
+    val confidencePercent: Int,
+)
 enum class Direction { CALL, PUT }
 
 object SignalEngine {
@@ -144,9 +150,12 @@ object SignalEngine {
             }
         }
         if (bull.isNotEmpty() && bear.isEmpty() && factorTypes(bull).size >= cfg.minFactors)
-            return TradeSignal(assetCode, Direction.CALL, last, bull)
+            return TradeSignal(assetCode, Direction.CALL, last, bull, confidencePercent(factorTypes(bull), bull))
         if (bear.isNotEmpty() && bull.isEmpty() && factorTypes(bear).size >= cfg.minFactors)
-            return TradeSignal(assetCode, Direction.PUT, last, bear)
+            return TradeSignal(assetCode, Direction.PUT, last, bear, confidencePercent(factorTypes(bear), bear))
         return null
     }
+
+    private fun confidencePercent(factors: Set<String>, reasons: List<String>): Int =
+        (55 + factors.size * 12 + reasons.size * 4).coerceIn(55, 95)
 }
