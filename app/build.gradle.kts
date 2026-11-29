@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("com.chaquo.python")
 }
 
 android {
@@ -11,9 +12,12 @@ android {
         applicationId = "com.tradematrix.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.4.0"
+        versionCode = 8
+        versionName = "1.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+        }
     }
 
     compileOptions {
@@ -41,6 +45,18 @@ android {
     }
 
     testOptions { unitTests.isReturnDefaultValues = true }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.11"
+        pip {
+            install("websockets>=12.0")
+            install("tzlocal>=5.2")
+            install("backoff>=2.2.1")
+            install("requests")
+        }
+    }
 }
 
 dependencies {

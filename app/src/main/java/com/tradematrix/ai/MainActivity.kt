@@ -11,12 +11,15 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -35,6 +38,8 @@ class MainActivity : Activity() {
     private lateinit var pocketResult: TextView
     private lateinit var compareResult: TextView
     private lateinit var historyView: TextView
+    private lateinit var ssidInput: EditText
+    private var pocketAssets = linkedMapOf<String, JSONObject>()
 
     private var yahooSnapshot: MarketSnapshot? = null
     private var yahooConnected = false
@@ -44,8 +49,6 @@ class MainActivity : Activity() {
     private var pocketLatestPrice: Double? = null
     private var pocketLatestTimestamp = 0L
     private val pocketCandles = mutableListOf<Candle>()
-    private lateinit var pocketClient: PocketWebSocketClient
-    private var waitingForBrowserConfirmation = false
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
@@ -60,9 +63,13 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 24, 24, 24)
+            setBackgroundColor(0xFF151A1F.toInt())
         }
-        val scroll = ScrollView(this)
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { setBackgroundColor(0xFF151A1F.toInt()) }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF151A1F.toInt())
+        }
         scroll.addView(content)
 
         content.addView(title("Trade Matrix AI", 28f))
@@ -90,6 +97,8 @@ class MainActivity : Activity() {
         yahooStatus = TextView(this).apply {
             text = "Статус: НЕ ПОДКЛЮЧЕНО\nИсточник: Yahoo Chart API\nПоследняя котировка: —"
             textSize = 14f
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundColor(0xFF232A31.toInt())
             setPadding(12, 12, 12, 12)
         }
         content.addView(yahooStatus)
@@ -101,17 +110,26 @@ class MainActivity : Activity() {
         content.addView(resultText(yahooResult, "YAHOO РЕЗУЛЬТАТ\nНажмите для получения сигнала"))
 
         content.addView(title("POCKET OPTION", 20f))
+        ssidInput = EditText(this).apply {
+            hint = "Полный SSID auth payload (42[...])"
+            setTextColor(0xFFFFFFFF.toInt())
+            setHintTextColor(0xFF9AA7B2.toInt())
+            setBackgroundColor(0xFF232A31.toInt())
+            setPadding(20, 16, 20, 16)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        content.addView(ssidInput)
         content.addView(Button(this).apply {
             text = "ПОДКЛЮЧИТЬ POCKET OPTION"
-            setOnClickListener { openPocketBrowser() }
-        })
-        content.addView(Button(this).apply {
-            text = "Я ВОШЁЛ В СВОЙ АККАУНТ — ПРОВЕРИТЬ ПОДКЛЮЧЕНИЕ"
             setOnClickListener { verifyPocketAccount() }
         })
         pocketStatus = TextView(this).apply {
-            text = "Состояние: НЕ ПОДКЛЮЧЕНО\nID аккаунта: не получен\nWebSocket: не подключён"
+            text = "Состояние: НЕ ПОДКЛЮЧЕНО\nID аккаунта: не получен\nSSID: не введён"
             textSize = 14f
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundColor(0xFF232A31.toInt())
             setPadding(12, 12, 12, 12)
         }
         content.addView(pocketStatus)
@@ -140,19 +158,27 @@ class MainActivity : Activity() {
         ).forEach { (key, label) ->
             content.addView(Switch(this).apply {
                 text = label
+                setTextColor(0xFFFFFFFF.toInt())
                 isChecked = prefs.getBoolean(key, key == "useLevels" || key == "usePriceAction" || key == "useRsi")
                 setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply() }
             })
         }
 
         content.addView(title("История сигналов", 18f))
-        historyView = TextView(this).apply { text = formatHistory(); textSize = 14f }
+        historyView = TextView(this).apply {
+            text = formatHistory()
+            textSize = 14f
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundColor(0xFF232A31.toInt())
+            setPadding(12, 12, 12, 12)
+        }
         content.addView(historyView)
 
         pairSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 prefs.edit().putInt("selectedPair", position).apply()
                 refreshYahoo(showErrors = false)
+                if (pocketAccountConfirmed) subscribePocketPair()
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
@@ -168,42 +194,19 @@ class MainActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
 
-        pocketClient = PocketWebSocketClient(object : PocketConnectionListener {
-            override fun onState(state: PocketConnectionState, detail: String) {
-                handler.post {
-                    pocketState = state
-                    updatePocketStatus(detail)
-                }
-            }
-            override fun onTick(tick: PocketTick) {
-                handler.post {
-                    pocketLatestPrice = tick.price
-                    pocketLatestTimestamp = tick.timestampSeconds
-                    val bucket = tick.timestampSeconds / 60
-                    val last = pocketCandles.lastOrNull()
-                    if (last == null || last.startBucket != bucket) {
-                        pocketCandles += Candle(bucket, tick.price, tick.price, tick.price, tick.price)
-                    } else {
-                        pocketCandles[pocketCandles.lastIndex] = last.copy(
-                            high = maxOf(last.high, tick.price),
-                            low = minOf(last.low, tick.price),
-                            close = tick.price,
-                        )
-                    }
-                    while (pocketCandles.size > 120) pocketCandles.removeAt(0)
-                    pocketState = PocketConnectionState.RECEIVING_QUOTES
-                    updatePocketStatus("Получены реальные котировки; соединение подтверждается тиками")
-                }
-            }
-        })
-
         handler.postDelayed(refreshRunnable, 60_000)
         refreshYahoo(showErrors = false)
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(refreshRunnable)
-        if (::pocketClient.isInitialized) pocketClient.disconnect()
+        executor.execute {
+            try {
+                PocketPythonBridge.disconnect()
+            } catch (_: Exception) {
+                // Best-effort disconnect; no trading or order operations are used.
+            }
+        }
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -211,49 +214,93 @@ class MainActivity : Activity() {
     private fun title(text: String, size: Float = 18f): TextView = TextView(this).apply {
         this.text = text
         textSize = size
+        setTextColor(0xFFFFFFFF.toInt())
         setPadding(0, 14, 0, 6)
     }
 
     private fun resultText(view: TextView, text: String): TextView = view.apply {
         this.text = text
         textSize = 16f
+        setTextColor(0xFFFFFFFF.toInt())
+        setBackgroundColor(0xFF232A31.toInt())
         setPadding(12, 12, 12, 12)
     }
 
-    private fun openPocketBrowser() {
-        waitingForBrowserConfirmation = true
-        pocketAccountConfirmed = false
-        pocketAccountId = null
-        pocketState = PocketConnectionState.WAITING_USER_CONFIRMATION
-        pocketStatus.text = "Состояние: ОЖИДАНИЕ ПОДТВЕРЖДЕНИЯ ПОЛЬЗОВАТЕЛЯ\n" +
-            "Открыт официальный сайт Pocket Option.\nПосле входа нажмите проверку подключения."
-        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/")))
-    }
-
     private fun verifyPocketAccount() {
-        if (!waitingForBrowserConfirmation) {
-            pocketStatus.text = "Состояние: ОЖИДАНИЕ АВТОРИЗАЦИИ\nСначала откройте и войдите на официальном сайте."
+        val ssid = ssidInput.text?.toString()?.trim().orEmpty()
+        if (ssid.isBlank()) {
+            pocketStatus.text = "Состояние: ОЖИДАНИЕ АВТОРИЗАЦИИ\nВведите ваш полный SSID auth payload. Пароль не запрашивается."
             return
         }
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
-        pocketStatus.text = "Состояние: ПРОВЕРКА АККАУНТА\nЗапрашивается подтверждённый серверный механизм…"
-        val result = PocketAccountVerifier.verify()
-        result.fold(
-            onSuccess = { session ->
-                pocketAccountConfirmed = true
-                pocketAccountId = session.accountId
-                pocketState = PocketConnectionState.ACCOUNT_ID_RECEIVED
-                pocketStatus.text = "Состояние: ID АККАУНТА ПОЛУЧЕН\nID: ${session.accountId}\nПодключение WebSocket…"
-                pocketClient.connect(currentInstrument().displayName)
-            },
-            onFailure = { error ->
-                pocketAccountConfirmed = false
-                pocketAccountId = null
-                pocketState = PocketConnectionState.ERROR
-                pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
-                    "Поддерживаемый официальный механизм авторизации недоступен.\n${error.message}"
-            },
-        )
+        pocketStatus.text = "Состояние: ПРОВЕРКА АККАУНТА\nPocketOptionApi подтверждает авторизацию через WebSocket…"
+        executor.execute {
+            val result = try {
+                PocketPythonBridge.connect(ssid)
+            } catch (error: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", error.message ?: "Python bridge unavailable")
+                }
+            }
+            handler.post {
+                if (result.optBoolean("ok", false)) {
+                    pocketAccountConfirmed = true
+                    pocketAccountId = result.optString("account_id").takeIf { it.isNotBlank() }
+                    pocketState = PocketConnectionState.ACCOUNT_CONFIRMED
+                    pocketStatus.text = "Состояние: АККАУНТ ПОДТВЕРЖДЁН\n" +
+                        "ID аккаунта: ${pocketAccountId ?: "получен сервером без ID"}\n" +
+                        "Время сервера синхронизировано"
+                    loadPocketAssets(result.optJSONObject("assets"))
+                    subscribePocketPair()
+                } else {
+                    pocketAccountConfirmed = false
+                    pocketAccountId = null
+                    pocketState = PocketConnectionState.ERROR
+                    pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
+                        (result.optString("error", "PocketOptionApi did not confirm the session"))
+                }
+            }
+        }
+    }
+
+    private fun loadPocketAssets(assetsObject: JSONObject?) {
+        pocketAssets.clear()
+        if (assetsObject == null) return
+        val keys = assetsObject.keys()
+        while (keys.hasNext()) {
+            val symbol = keys.next()
+            val info = assetsObject.optJSONObject(symbol) ?: continue
+            if (info.optBoolean("is_available", false)) {
+                pocketAssets[symbol] = info
+            }
+        }
+    }
+
+    private fun subscribePocketPair() {
+        val symbol = pocketSymbol()
+        if (symbol.isBlank()) return
+        executor.execute {
+            val result = try {
+                PocketPythonBridge.subscribe(symbol, 60)
+            } catch (error: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", error.message ?: "Subscription failed")
+                }
+            }
+            handler.post {
+                if (result.optBoolean("ok", false)) {
+                    pocketState = PocketConnectionState.CONNECTED
+                    updatePocketStatus("PocketOptionApi подписан на $symbol")
+                    refreshPocketMarket(showErrors = false)
+                } else {
+                    pocketState = PocketConnectionState.ERROR
+                    pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
+                        result.optString("error", "Не удалось подписаться на котировки")
+                }
+            }
+        }
     }
 
     private fun updatePocketStatus(detail: String) {
@@ -347,7 +394,89 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun pocketSymbol(): String {
+        val display = currentInstrument().displayName.replace("/", "")
+        val otc = "${display}_otc"
+        if (pocketAssets.containsKey(otc)) return otc
+        if (pocketAssets.containsKey(display)) return display
+        return otc
+    }
+
+    private fun refreshPocketMarket(showErrors: Boolean, onComplete: (() -> Unit)? = null) {
+        if (!pocketAccountConfirmed) {
+            pocketState = PocketConnectionState.ERROR
+            pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nPocket Option не авторизован"
+            onComplete?.invoke()
+            return
+        }
+        val symbol = pocketSymbol()
+        executor.execute {
+            val result = try {
+                PocketPythonBridge.subscribe(symbol, 60)
+                PocketPythonBridge.market(symbol, 60, 45000, 1)
+            } catch (error: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", error.message ?: "Market request failed")
+                }
+            }
+            handler.post {
+                if (result.optBoolean("ok", false)) {
+                    pocketCandles.clear()
+                    val candles = result.optJSONArray("candles")
+                    if (candles != null) {
+                        for (i in 0 until candles.length()) {
+                            val candle = candles.optJSONObject(i) ?: continue
+                            val time = candle.optLong("time", candle.optLong("timestamp", 0L))
+                            val open = candle.optDouble("open", Double.NaN)
+                            val high = candle.optDouble("high", Double.NaN)
+                            val low = candle.optDouble("low", Double.NaN)
+                            val close = candle.optDouble("close", Double.NaN)
+                            if (time > 0 && open.isFinite() && high.isFinite() &&
+                                low.isFinite() && close.isFinite() && open > 0 &&
+                                high >= low && close > 0
+                            ) {
+                                pocketCandles += Candle(time, open, high, low, close)
+                            }
+                        }
+                        while (pocketCandles.size > 120) pocketCandles.removeAt(0)
+                    }
+                    val ticks = result.optJSONArray("ticks")
+                    if (ticks != null && ticks.length() > 0) {
+                        val last = ticks.optJSONArray(ticks.length() - 1)
+                        if (last != null) {
+                            pocketLatestTimestamp = last.optLong(0)
+                            pocketLatestPrice = last.optDouble(1, Double.NaN).takeIf { it.isFinite() && it > 0 }
+                        }
+                    }
+                    if (pocketLatestTimestamp <= 0 && pocketCandles.isNotEmpty()) {
+                        pocketLatestTimestamp = pocketCandles.last().startBucket
+                        pocketLatestPrice = pocketCandles.last().close
+                    }
+                    pocketState = if (pocketCandles.isNotEmpty() && pocketLatestPrice != null) {
+                        PocketConnectionState.RECEIVING_QUOTES
+                    } else {
+                        PocketConnectionState.CONNECTED
+                    }
+                    updatePocketStatus("Реальные котировки и свечи Pocket Option обновлены")
+                } else {
+                    pocketState = PocketConnectionState.ERROR
+                    pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
+                        result.optString("error", "PocketOptionApi не получил рыночные данные")
+                    if (showErrors) Toast.makeText(this, result.optString("error"), Toast.LENGTH_LONG).show()
+                }
+                onComplete?.invoke()
+            }
+        }
+    }
+
     private fun requestPocketSignal() {
+        refreshPocketMarket(showErrors = true, onComplete = {
+            calculatePocketSignal()
+        })
+    }
+
+    private fun calculatePocketSignal() {
         val instrument = currentInstrument()
         val expiration = currentExpiration()
         val result = PocketAnalysisEngine.analyze(
@@ -362,6 +491,13 @@ class MainActivity : Activity() {
             strategyConfig(),
         )
         pocketResult.text = formatSourceResult("POCKET OPTION", instrument.displayName, expiration.second, result)
+        pocketResult.setTextColor(
+            when (result.direction) {
+                Direction.CALL -> 0xFF35D07F.toInt()
+                Direction.PUT -> 0xFFFF5A67.toInt()
+                null -> 0xFFB0BAC5.toInt()
+            }
+        )
         addHistory(instrument.displayName, expiration.second, result.direction?.name ?: "НЕТ СИГНАЛА", result.confidencePercent)
     }
 

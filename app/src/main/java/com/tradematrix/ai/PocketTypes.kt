@@ -1,0 +1,15 @@
+package com.tradematrix.ai
+
+enum class PocketConnectionState {
+    DISCONNECTED,
+    WAITING_AUTHORIZATION,
+    WAITING_USER_CONFIRMATION,
+    VERIFYING_ACCOUNT,
+    ACCOUNT_CONFIRMED,
+    ACCOUNT_ID_RECEIVED,
+    CONNECTING,
+    CONNECTED,
+    RECEIVING_QUOTES,
+    RECONNECTING,
+    ERROR,
+}

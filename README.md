@@ -1,12 +1,10 @@
 # Trade Matrix AI
 
-Android application TradeMatrix-AI v1.4.0. It includes independent Yahoo Finance and Pocket Option analysis engines, a strict Pocket Option verification workflow, source comparison and automatic Yahoo polling.
+Android application TradeMatrix-AI v1.5.0. It keeps the existing analytical engine and UI while embedding the upstream PocketOptionApi Python client through Chaquopy.
 
 ## Pocket Option integration status
 
-The app does not claim or emulate an authenticated broker session. No public official Pocket Option trading API or official Android SDK is integrated. The app opens the official website for manual account login, but the Android app does not receive browser cookies or credentials.
-
-The **Я ВОШЁЛ В СВОЙ АККАУНТ — ПРОВЕРИТЬ ПОДКЛЮЧЕНИЕ** action checks for an app-managed authorized session obtained through a supported official mechanism. It does not infer authorization from the fact that a browser was opened, and it does not accept or store a password. Without a verified server response containing the account ID, the app reports authentication as failed and does not start an authenticated Pocket Option WebSocket.
+The app uses the user's full PocketOptionApi Socket.IO auth payload (SSID). The payload is passed only to the embedded Chaquopy Python process and is not persisted or sent to third-party servers. The app does not request a password or cookies and does not imitate authorization. It requires a real `successauth`/`connected` response from PocketOptionApi before displaying market data.
 
 The alternative market-data source is the public Yahoo Chart JSON endpoint. It supplies real 1-minute OHLC history for the listed major FX pairs. It is not a Pocket Option broker feed and OTC pairs are not claimed or listed.
 
@@ -24,21 +22,20 @@ Use of `https://pocketoption.com/` is limited to opening the official website fr
 
 ## Pocket Option WebSocket status
 
-The app contains a separate OkHttp WebSocket implementation for a third-party, reverse-engineered Pocket Option Socket.IO-style endpoint. It does not use an official Pocket Option SDK or official public API.
+The old Kotlin/OkHttp reverse-engineered WebSocket client has been removed. Pocket Option now runs the vendored upstream `PocketOptionApi` 2.0 Python client inside the Android APK using Chaquopy. The bridge uses only connection, auth, asset, subscription, tick and candle APIs.
 
-Practical validation on 2026-11-29 failed because `api.pocketoption.com` did not resolve in the build environment (`Name or service not known`). Therefore no live Pocket Option tick updates were received and the app never shows a false `ПОДКЛЮЧЕНО` state.
-
-The client performs real DNS/TLS/TCP and WebSocket connection attempts, Engine.IO heartbeat handling, Socket.IO `subfor` subscription attempts and JSON tick parsing. External browser authentication does not transfer cookies or an authenticated SSID to Android, and no password or cookie is requested or persisted.
+PocketOptionApi provides `successauth` confirmation, live assets, real-time ticks, historical candles and automatic reconnect/backoff behavior. The app never calls `buy`, `openOrder`, `check_win`, or any order/deal API.
 
 Yahoo Finance remains an explicit fallback source. It is never represented as Pocket Option data.
 
 ## Manual workflow
 
-1. Press **ПОДКЛЮЧИТЬ POCKET OPTION** to open the official website in the device browser.
-2. Log in there manually. The Android app does not request or store account passwords.
-3. Return to the app and press **Я ВОШЁЛ В СВОЙ АККАУНТ — ПРОВЕРИТЬ ПОДКЛЮЧЕНИЕ**.
-4. The app requires a verified server response, account ID and subsequent real ticks before showing Pocket Option as the source.
-5. Choose the expiration and press **ПОЛУЧИТЬ СИГНАЛ** to analyze real source candles.
+1. Obtain your own valid PocketOption Socket.IO auth payload (`42["auth",{"session":"...","isDemo":...}]`) through your browser/session workflow.
+2. Paste that payload into the SSID field and press **ПОДКЛЮЧИТЬ POCKET OPTION**.
+3. PocketOptionApi must confirm `successauth`, synchronized server time and a live asset catalog.
+4. Choose an available pair and expiration.
+5. Press **ПОЛУЧИТЬ СИГНАЛ POCKET OPTION** to fetch live ticks and candles before analysis.
+6. A stale tick/candle older than five minutes produces NO SIGNAL.
 
 The app has no BUY/SELL controls, order API or background trade execution.
 
@@ -49,11 +46,13 @@ The app has no BUY/SELL controls, order API or background trade execution.
 - Kotlin analysis core for candle aggregation, support/resistance, pin-bars, engulfing, RSI, trend, volatility and CALL/PUT conflict/minimum-factor gating.
 - Unit tests for candle aggregation, RSI, OHLC validation, confidence and conflict handling.
 
-## Not yet implemented or verified
+## Implementation status
 
-This is not a full PocketOption client. The original source relies on the third-party `pocket-option==0.1.5` Python client, Socket.IO authentication/session handling, a runtime OTC enum and SQLite-backed settings/history. Those pieces have not been ported or integrated here. Consequently the app currently has **no verified broker connection, no real-time Pocket Option quotes, no OTC catalog feed and no background worker**. It intentionally does not claim successful authentication or fabricate quotes.
-
-The strategy defaults and thresholds are modeled from the upstream source, but numerical behavior should be validated against the original implementation with a test corpus before claiming exact equivalence. In particular, the upstream README describes Wilder-smoothed RSI while the checked-in Python code computes a simple average over the configured period; this initial Kotlin implementation follows the actual Python implementation.
+- PocketOptionApi source revision `5b7418a51f577732a4e7f7aeeecf969610bda3cb` is vendored under `app/src/main/python/pocketoptionapi`.
+- Chaquopy runs the Python process inside the Android app.
+- Kotlin calls a JSON-only bridge; it never exposes or calls PocketOptionApi trading methods.
+- Live success is gated by PocketOptionApi auth, time sync, tick timestamps and candle freshness.
+- If no real SSID is available or the server rejects it, the app reports a concrete connection failure and emits NO SIGNAL.
 
 ## Build
 
@@ -68,7 +67,7 @@ JAVA_HOME=/path/to/jdk-17 ./gradlew :app:assembleDebug
 
 ## Verified build
 
-- Version: 1.4.0.
+- Version: 1.5.0.
 - Unit tests: passed.
 - Android lint: passed.
 - Debug APK: built and signature verification is reported below.
@@ -88,10 +87,12 @@ The live check on this date encountered stale Sunday/market-closed Yahoo data (t
 
 ## Live Pocket Option check (2026-11-29)
 
-- External browser: official Pocket Option website can be opened; no password or cookie is requested by the app.
-- DNS/TLS/handshake: `api.pocketoption.com` did not resolve in the build environment, and the official website request timed out in this environment.
-- Account ID: not obtained because no confirmed Pocket Option server response/session was available.
-- WebSocket: not authenticated, not claimed as connected, and no Pocket Option quotes are shown.
+- DNS: the upstream demo and real `po.market` server names resolved.
+- WebSocket: PocketOptionApi reached the demo Socket.IO endpoint and synchronized an initial server timestamp from the HTTP `Date` header.
+- Asset catalog: a live asset-catalog update containing 183 entries was received during the network check.
+- Authorization: a deliberately invalid SSID was rejected by the server with namespace disconnect `41`; no account or real market stream was claimed.
+- Real user data: no valid user SSID is available in this environment, so successful auth, real ticks, user account ID and historical candles were **not** verified.
+- The app deliberately reports NO SIGNAL until successauth, time sync and fresh real timestamps/candles are all confirmed.
 
 ## Upstream
 
