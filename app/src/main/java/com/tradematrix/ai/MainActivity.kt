@@ -27,6 +27,7 @@ class MainActivity : Activity() {
     private val freshness by lazy { TextView(this) }
     private val result by lazy { TextView(this) }
     private val history by lazy { TextView(this) }
+    private val dataSource by lazy { TextView(this) }
     private lateinit var pairSpinner: Spinner
     private lateinit var expirationSpinner: Spinner
     private val executor = Executors.newSingleThreadExecutor()
@@ -41,10 +42,16 @@ class MainActivity : Activity() {
     private var snapshot: MarketSnapshot? = null
     private var marketConnected = false
     private var pendingBrowserCheck = false
+    private var activeSource = "YAHOO FINANCE"
+    private val pocketCandles = mutableListOf<Candle>()
+    private var pocketLatestPrice: Double? = null
+    private var pocketLatestTimestamp: Long = 0
+    private lateinit var pocketClient: PocketWebSocketClient
+    private var pocketState = PocketConnectionState.DISCONNECTED
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
-            if (marketConnected) refreshMarketData(showErrors = false)
+            if (activeSource == "YAHOO FINANCE" && marketConnected) refreshMarketData(showErrors = false)
             handler.postDelayed(this, 60_000)
         }
     }
@@ -73,9 +80,17 @@ class MainActivity : Activity() {
             text = "ПОДКЛЮЧИТЬ POCKET OPTION"
             setOnClickListener {
                 pendingBrowserCheck = true
-                status.text = "Проверка альтернативного рыночного источника…"
+                pocketState = PocketConnectionState.CONNECTING
+                status.text = "ПОДКЛЮЧЕНИЕ\nЗапуск проверки WebSocket Pocket Option…"
+                val instrument = MarketDataRepository.instruments[pairSpinner.selectedItemPosition]
+                pocketClient.connect(instrument.displayName)
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/")))
             }
+        })
+        content.addView(dataSource.apply {
+            text = "Источник данных: YAHOO FINANCE"
+            textSize = 14f
+            setPadding(0, 8, 0, 8)
         })
         content.addView(TextView(this).apply {
             text = "Валютная пара"; textSize = 18f; setPadding(0, 18, 0, 6)
@@ -135,19 +150,65 @@ class MainActivity : Activity() {
         content.addView(history.apply { textSize = 14f; text = formatHistory() })
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
+        pocketClient = PocketWebSocketClient(object : PocketConnectionListener {
+            override fun onState(state: PocketConnectionState, detail: String) {
+                handler.post {
+                    pocketState = state
+                    dataSource.text = "Источник данных: POCKET OPTION"
+                    status.text = when (state) {
+                        PocketConnectionState.CONNECTING -> "ПОДКЛЮЧЕНИЕ\n$detail"
+                        PocketConnectionState.CONNECTED -> "ПОДКЛЮЧЕНО\nОжидание подтвержденного потока котировок…"
+                        PocketConnectionState.RECEIVING_QUOTES -> "ПОЛУЧЕНИЕ КОТИРОВОК\n$detail"
+                        PocketConnectionState.RECONNECTING -> "ПЕРЕПОДКЛЮЧЕНИЕ\n$detail"
+                        PocketConnectionState.ERROR -> "ОШИБКА ПОДКЛЮЧЕНИЯ\n$detail"
+                        PocketConnectionState.DISCONNECTED -> "ПОТОК ДАННЫХ ОТКЛЮЧЕН"
+                    }
+                    if (state == PocketConnectionState.ERROR) {
+                        activeSource = "YAHOO FINANCE"
+                        dataSource.text = "Источник данных: YAHOO FINANCE — резервный"
+                    }
+                }
+            }
+
+            override fun onTick(tick: PocketTick) {
+                handler.post {
+                    pocketLatestPrice = tick.price
+                    pocketLatestTimestamp = tick.timestampSeconds
+                    val bucket = tick.timestampSeconds / 60
+                    val last = pocketCandles.lastOrNull()
+                    if (last == null || last.startBucket != bucket) {
+                        pocketCandles += Candle(bucket, tick.price, tick.price, tick.price, tick.price)
+                    } else {
+                        pocketCandles[pocketCandles.lastIndex] = last.copy(
+                            high = maxOf(last.high, tick.price),
+                            low = minOf(last.low, tick.price),
+                            close = tick.price,
+                        )
+                    }
+                    while (pocketCandles.size > 120) pocketCandles.removeAt(0)
+                    activeSource = "POCKET OPTION"
+                    dataSource.text = "Источник данных: POCKET OPTION"
+                    currentPrice.text = "Текущая цена: ${"%.5f".format(Locale.US, tick.price)}"
+                    val ageMillis = (System.currentTimeMillis() - tick.timestampSeconds * 1000).coerceAtLeast(0)
+                    freshness.text = if (ageMillis <= 5 * 60_000) {
+                        "Актуальность данных: АКТУАЛЬНЫЕ"
+                    } else {
+                        "Актуальность данных: УСТАРЕЛИ"
+                    }
+                }
+            }
+        })
         handler.postDelayed(refreshRunnable, 60_000)
     }
 
     override fun onResume() {
         super.onResume()
-        if (pendingBrowserCheck) {
-            pendingBrowserCheck = false
-            refreshMarketData(showErrors = true)
-        }
+        pendingBrowserCheck = false
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(refreshRunnable)
+        if (this::pocketClient.isInitialized) pocketClient.disconnect()
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -195,6 +256,21 @@ class MainActivity : Activity() {
             .putInt("selectedPair", pairSpinner.selectedItemPosition)
             .putInt("expirationSeconds", expiration.first)
             .apply()
+        if (activeSource == "POCKET OPTION" &&
+            pocketState == PocketConnectionState.RECEIVING_QUOTES &&
+            pocketLatestPrice != null &&
+            pocketCandles.size >= 20
+        ) {
+            val ageMillis = (System.currentTimeMillis() - pocketLatestTimestamp * 1000).coerceAtLeast(0)
+            if (ageMillis <= 5 * 60_000) {
+                analyzeCandleSnapshot(instrument.displayName, pocketCandles, pocketLatestPrice!!, expiration)
+                return
+            }
+            val stale = "НЕТ СИГНАЛА\nPocket Option данные устарели."
+            result.text = stale
+            addHistory(instrument.displayName, expiration.second, "НЕТ СИГНАЛА", null)
+            return
+        }
         result.text = "Получение актуальных свечей…"
         executor.execute {
             val loaded = MarketDataRepository.fetch(instrument)
@@ -224,11 +300,11 @@ class MainActivity : Activity() {
                         val formattedTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
                             .format(Date(System.currentTimeMillis()))
                         if (signal == null) {
-                            result.text = "НЕТ СИГНАЛА\nПара: ${instrument.displayName}\nЭкспирация: ${expiration.second}\n" +
+                            result.text = "НЕТ СИГНАЛА\nИсточник: YAHOO FINANCE\nПара: ${instrument.displayName}\nЭкспирация: ${expiration.second}\n" +
                                 "Цена: ${"%.5f".format(Locale.US, newSnapshot.currentPrice)}\nВремя: $formattedTime"
                             addHistory(instrument.displayName, expiration.second, "НЕТ СИГНАЛА", null)
                         } else {
-                            result.text = "${signal.direction}\nПара: ${instrument.displayName}\nЭкспирация: ${expiration.second}\n" +
+                            result.text = "${signal.direction}\nИсточник: YAHOO FINANCE\nПара: ${instrument.displayName}\nЭкспирация: ${expiration.second}\n" +
                                 "Цена: ${"%.5f".format(Locale.US, newSnapshot.currentPrice)}\n" +
                                 "Уверенность: ${signal.confidencePercent}% (не вероятность прибыли)\n" +
                                 "Время: $formattedTime\nПричины:\n${signal.reasons.joinToString("\n")}"
@@ -254,6 +330,36 @@ class MainActivity : Activity() {
             System.currentTimeMillis(), symbol, expiration, resultText, confidence,
         ))
         history.text = formatHistory()
+    }
+
+    private fun analyzeCandleSnapshot(
+        symbol: String,
+        candles: List<Candle>,
+        currentPrice: Double,
+        expiration: Pair<Int, String>,
+    ) {
+        val cfg = StrategyConfig(
+            expirationSeconds = expiration.first,
+            useLevels = prefs.getBoolean("useLevels", true),
+            usePriceAction = prefs.getBoolean("usePriceAction", true),
+            useRsi = prefs.getBoolean("useRsi", true),
+            useTrend = prefs.getBoolean("useTrend", false),
+            useVolatility = prefs.getBoolean("useVolatility", false),
+        )
+        val signal = SignalEngine.detectSignal(symbol, candles, cfg)
+        val formattedTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            .format(Date(System.currentTimeMillis()))
+        if (signal == null) {
+            result.text = "НЕТ СИГНАЛА\nИсточник: POCKET OPTION\nПара: $symbol\n" +
+                "Экспирация: ${expiration.second}\nЦена: ${"%.5f".format(Locale.US, currentPrice)}\nВремя: $formattedTime"
+            addHistory(symbol, expiration.second, "НЕТ СИГНАЛА", null)
+        } else {
+            result.text = "${signal.direction}\nИсточник: POCKET OPTION\nПара: $symbol\n" +
+                "Экспирация: ${expiration.second}\nЦена: ${"%.5f".format(Locale.US, currentPrice)}\n" +
+                "Уверенность: ${signal.confidencePercent}% (не вероятность прибыли)\n" +
+                "Время: $formattedTime\nПричины:\n${signal.reasons.joinToString("\n")}"
+            addHistory(symbol, expiration.second, signal.direction.name, signal.confidencePercent)
+        }
     }
 
     private fun formatHistory(): String {

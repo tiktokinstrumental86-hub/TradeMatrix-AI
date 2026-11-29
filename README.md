@@ -19,6 +19,16 @@ Use of `https://pocketoption.com/` is limited to opening the official website fr
 - A signal is rejected if no usable connection exists or the latest candle is older than five minutes.
 - Signal history is stored locally.
 
+## Pocket Option WebSocket status
+
+The app contains a separate OkHttp WebSocket implementation for a third-party, reverse-engineered Pocket Option Socket.IO-style endpoint. It does not use an official Pocket Option SDK or official public API.
+
+Practical validation on 2026-11-29 failed because `api.pocketoption.com` did not resolve in the build environment (`Name or service not known`). Therefore no live Pocket Option tick updates were received and the app never shows a false `ПОДКЛЮЧЕНО` state.
+
+The client performs real DNS/TLS/TCP and WebSocket connection attempts, Engine.IO heartbeat handling, Socket.IO `subfor` subscription attempts and JSON tick parsing. External browser authentication does not transfer cookies or an authenticated SSID to Android, and no password or cookie is requested or persisted.
+
+Yahoo Finance remains an explicit fallback source. It is never represented as Pocket Option data.
+
 ## Manual workflow
 
 1. Press **ПОДКЛЮЧИТЬ POCKET OPTION** to open the official website in the device browser.
