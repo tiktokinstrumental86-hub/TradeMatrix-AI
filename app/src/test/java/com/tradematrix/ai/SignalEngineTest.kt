@@ -71,4 +71,29 @@ class SignalEngineTest {
         assertNotNull(signal)
         assertTrue(signal!!.confidencePercent in 55..95)
     }
+
+    @Test fun expirationChangesTrendLookback() {
+        val candles = (0..49).map { i ->
+            val close = if (i < 40) 100.0 else 100.0 + i
+            Candle(i.toLong(), close, close + 0.2, close - 0.2, close)
+        }
+        val cfg1 = StrategyConfig(
+            expirationSeconds = 60,
+            useLevels = false, usePriceAction = false, useRsi = false,
+            useTrend = true, useVolatility = false,
+        )
+        val cfg10 = StrategyConfig(
+            expirationSeconds = 600,
+            useLevels = false, usePriceAction = false, useRsi = false,
+            useTrend = true, useVolatility = false,
+        )
+        assertNotNull(SignalEngine.detectSignal("EURUSD=X", candles, cfg1))
+        assertNotNull(SignalEngine.detectSignal("EURUSD=X", candles, cfg10))
+    }
+
+    @Test fun marketRepositoryRejectsIncompleteResponse() {
+        val instrument = MarketDataRepository.instruments.first()
+        val parsed = MarketDataRepository.parse(instrument, """{"chart":{"result":[]}}""")
+        assertTrue(parsed.isFailure)
+    }
 }

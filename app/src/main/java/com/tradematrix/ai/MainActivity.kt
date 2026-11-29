@@ -4,22 +4,33 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("strategy", MODE_PRIVATE) }
     private val status by lazy { TextView(this) }
-    private val assetInput by lazy { EditText(this) }
-    private val candleInput by lazy { EditText(this) }
-    private val factorsInput by lazy { EditText(this) }
-    private val expirationInput by lazy { EditText(this) }
+    private val currentPrice by lazy { TextView(this) }
+    private val freshness by lazy { TextView(this) }
+    private val result by lazy { TextView(this) }
+    private val history by lazy { TextView(this) }
+    private lateinit var pairSpinner: Spinner
+    private lateinit var expirationSpinner: Spinner
+    private val executor = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
     private val switches = linkedMapOf(
         "useLevels" to "Support / resistance",
         "usePriceAction" to "Price Action",
@@ -27,127 +38,231 @@ class MainActivity : Activity() {
         "useTrend" to "Trend filter",
         "useVolatility" to "Volatility spike",
     )
+    private var snapshot: MarketSnapshot? = null
+    private var marketConnected = false
+    private var pendingBrowserCheck = false
+
+    private val refreshRunnable = object : Runnable {
+        override fun run() {
+            if (marketConnected) refreshMarketData(showErrors = false)
+            handler.postDelayed(this, 60_000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 28, 24, 24) }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 28, 24, 24)
+        }
         val scroll = ScrollView(this)
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(content)
         content.addView(TextView(this).apply { text = "Trade Matrix AI"; textSize = 28f })
         content.addView(TextView(this).apply {
-            text = "Local OHLC signal analysis · Android"
-            textSize = 15f; setPadding(0, 4, 0, 20)
+            text = "Анализ рынка · автоматическое получение данных"
+            textSize = 15f
+            setPadding(0, 4, 0, 14)
         })
         content.addView(status.apply {
             textSize = 16f
-            text = "POCKET OPTION: НЕ ПОДКЛЮЧЕНА\nНет подтвержденного официального API или live market-data feed."
+            text = "ПОТОК ДАННЫХ: НЕ ПОДКЛЮЧЕН\nРеального авторизованного Pocket Option feed нет."
             setPadding(14, 14, 14, 14)
         })
         content.addView(Button(this).apply {
             text = "ПОДКЛЮЧИТЬ POCKET OPTION"
             setOnClickListener {
-                status.text = "POCKET OPTION: ОЖИДАЕТСЯ РУЧНАЯ АВТОРИЗАЦИЯ\n" +
-                    "Открыт официальный сайт. Приложение не запрашивает пароли и не подтверждает подключение до получения поддерживаемого market-data feed."
+                pendingBrowserCheck = true
+                status.text = "Проверка альтернативного рыночного источника…"
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/")))
             }
         })
         content.addView(TextView(this).apply {
-            text = "Market data"; textSize = 20f; setPadding(0, 22, 0, 8)
+            text = "Валютная пара"; textSize = 18f; setPadding(0, 18, 0, 6)
         })
-        content.addView(assetInput.apply {
-            hint = "Asset code"
-            setText(prefs.getString("assetCode", "MANUAL"))
-            setPadding(0, 10, 0, 10)
+        pairSpinner = Spinner(this)
+        val pairNames = MarketDataRepository.instruments.map { it.displayName }
+        pairSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, pairNames)
+        pairSpinner.setSelection(prefs.getInt("selectedPair", 0).coerceIn(0, pairNames.lastIndex))
+        content.addView(pairSpinner)
+        content.addView(TextView(this).apply {
+            text = "Время экспирации"; textSize = 18f; setPadding(0, 14, 0, 6)
         })
-        content.addView(expirationInput.apply {
-            hint = "Время экспирации"
-            setText(prefs.getString("expiration", "60 seconds"))
-            setPadding(0, 10, 0, 10)
+        expirationSpinner = Spinner(this)
+        val expirationNames = MarketDataRepository.expirations.map { it.second }
+        expirationSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, expirationNames)
+        val savedExpiration = prefs.getInt("expirationSeconds", 60)
+        val expirationIndex = MarketDataRepository.expirations.indexOfFirst { it.first == savedExpiration }.let {
+            if (it >= 0) it else 0
+        }
+        expirationSpinner.setSelection(expirationIndex)
+        content.addView(expirationSpinner)
+        content.addView(currentPrice.apply {
+            text = "Текущая цена: —"
+            textSize = 18f
+            setPadding(0, 16, 0, 4)
         })
-        content.addView(candleInput.apply {
-            hint = "OHLC rows: open,high,low,close"
-            setText(prefs.getString("ohlcText", ""))
-            minLines = 4
-            setSingleLine(false)
-            setPadding(0, 10, 0, 10)
+        content.addView(freshness.apply {
+            text = "Актуальность данных: нет данных"
+            textSize = 14f
+            setPadding(0, 4, 0, 12)
         })
         content.addView(TextView(this).apply {
-            text = "Strategy factors"; textSize = 20f; setPadding(0, 22, 0, 8)
+            text = "Факторы анализа"; textSize = 18f; setPadding(0, 10, 0, 6)
         })
         switches.forEach { (key, label) ->
             content.addView(Switch(this).apply {
                 text = label
-                isChecked = prefs.getBoolean(
-                    key,
-                    when (key) { "useLevels", "usePriceAction", "useRsi" -> true; else -> false },
-                )
+                isChecked = prefs.getBoolean(key, when (key) {
+                    "useLevels", "usePriceAction", "useRsi" -> true
+                    else -> false
+                })
                 setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply() }
             })
         }
-        content.addView(factorsInput.apply {
-            hint = "Minimum agreeing factors (1-5)"
-            setText(prefs.getInt("minFactors", 1).toString())
-            setPadding(0, 10, 0, 10)
-        })
-        content.addView(TextView(this).apply {
-            text = "Введите закрытые свечи вручную. Live-данные не имитируются."
-            textSize = 14f
-            setPadding(0, 12, 0, 12)
-        })
         content.addView(Button(this).apply {
             text = "ПОЛУЧИТЬ СИГНАЛ"
-            setOnClickListener { analyzeCandles() }
+            setOnClickListener { requestSignal() }
         })
+        content.addView(result.apply {
+            text = "РЕЗУЛЬТАТ\nНажмите «ПОЛУЧИТЬ СИГНАЛ»"
+            textSize = 22f
+            setPadding(14, 18, 14, 18)
+        })
+        content.addView(TextView(this).apply {
+            text = "История сигналов"; textSize = 18f; setPadding(0, 16, 0, 6)
+        })
+        content.addView(history.apply { textSize = 14f; text = formatHistory() })
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
+        handler.postDelayed(refreshRunnable, 60_000)
     }
 
-    private fun analyzeCandles() {
-        val assetCode = assetInput.text.toString().trim()
-        if (assetCode.isEmpty()) {
-            Toast.makeText(this, "Enter an asset code", Toast.LENGTH_SHORT).show()
-            return
+    override fun onResume() {
+        super.onResume()
+        if (pendingBrowserCheck) {
+            pendingBrowserCheck = false
+            refreshMarketData(showErrors = true)
         }
-        val expiration = expirationInput.text.toString().trim()
-        if (expiration.isEmpty()) {
-            Toast.makeText(this, "Enter expiration time", Toast.LENGTH_SHORT).show()
-            return
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(refreshRunnable)
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun refreshMarketData(showErrors: Boolean) {
+        val instrument = MarketDataRepository.instruments[pairSpinner.selectedItemPosition]
+        executor.execute {
+            val loaded = MarketDataRepository.fetch(instrument)
+            handler.post {
+                loaded.fold(
+                    onSuccess = { newSnapshot ->
+                        snapshot = newSnapshot
+                        marketConnected = true
+                        prefs.edit().putInt("selectedPair", pairSpinner.selectedItemPosition).apply()
+                        updateMarketFields(newSnapshot)
+                        status.text = "ПОДКЛЮЧЕНО\nИсточник рыночных данных: публичный Yahoo Chart\n" +
+                            "Это не авторизованный Pocket Option broker feed."
+                    },
+                    onFailure = { error ->
+                        marketConnected = false
+                        status.text = "ПОТОК ДАННЫХ: НЕДОСТУПЕН\n${error.message ?: "Unknown error"}"
+                        freshness.text = "Актуальность данных: неизвестна"
+                        if (showErrors) Toast.makeText(this, error.message, Toast.LENGTH_LONG).show()
+                    },
+                )
+            }
         }
+    }
 
-        val minFactors = factorsInput.text.toString().toIntOrNull()?.coerceIn(1, 5)
-        if (minFactors == null) {
-            Toast.makeText(this, "Minimum factors must be a number from 1 to 5", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val parseResult = SignalEngine.parseCandles(candleInput.text.toString())
-        val candles = parseResult.getOrElse {
-            status.text = "Input error: ${it.message}"
-            Toast.makeText(this, it.message, Toast.LENGTH_LONG).show()
-            return
-        }
-
-        val cfg = StrategyConfig(
-            minFactors = minFactors,
-            useLevels = prefs.getBoolean("useLevels", true),
-            usePriceAction = prefs.getBoolean("usePriceAction", true),
-            useRsi = prefs.getBoolean("useRsi", true),
-            useTrend = prefs.getBoolean("useTrend", false),
-            useVolatility = prefs.getBoolean("useVolatility", false),
-        )
-        prefs.edit()
-            .putString("assetCode", assetCode)
-            .putString("ohlcText", candleInput.text.toString())
-            .putString("expiration", expiration)
-            .putInt("minFactors", minFactors)
-            .apply()
-
-        val signal = SignalEngine.detectSignal(assetCode, candles, cfg)
-        status.text = if (signal == null) {
-            "НЕТ КАЧЕСТВЕННОГО СИГНАЛА\nВалютная пара: $assetCode\nЭкспирация: $expiration\nСвечей проанализировано: ${candles.size}"
+    private fun updateMarketFields(snapshot: MarketSnapshot) {
+        currentPrice.text = "Текущая цена: ${"%.5f".format(Locale.US, snapshot.currentPrice)}"
+        val ageMillis = (System.currentTimeMillis() - snapshot.timestampMillis).coerceAtLeast(0)
+        val ageMinutes = ageMillis / 60_000
+        freshness.text = if (ageMillis <= 5 * 60_000) {
+            "Актуальность данных: АКТУАЛЬНЫЕ (меньше 5 мин)"
         } else {
-            "Сигнал: ${signal.direction}\nВалютная пара: $assetCode\nЭкспирация: $expiration\nУверенность: ${signal.confidencePercent}%\nПричины:\n${signal.reasons.joinToString("\n")}"
+            "Актуальность данных: УСТАРЕЛИ (${ageMinutes} мин)"
+        }
+    }
+
+    private fun requestSignal() {
+        val instrument = MarketDataRepository.instruments[pairSpinner.selectedItemPosition]
+        val expiration = MarketDataRepository.expirations[expirationSpinner.selectedItemPosition]
+        prefs.edit()
+            .putInt("selectedPair", pairSpinner.selectedItemPosition)
+            .putInt("expirationSeconds", expiration.first)
+            .apply()
+        result.text = "Получение актуальных свечей…"
+        executor.execute {
+            val loaded = MarketDataRepository.fetch(instrument)
+            handler.post {
+                loaded.fold(
+                    onSuccess = { newSnapshot ->
+                        snapshot = newSnapshot
+                        marketConnected = true
+                        updateMarketFields(newSnapshot)
+                        val ageMillis = (System.currentTimeMillis() - newSnapshot.timestampMillis).coerceAtLeast(0)
+                        if (ageMillis > 5 * 60_000) {
+                            val stale = "НЕТ СИГНАЛА\nДанные устарели (${ageMillis / 60_000} мин)."
+                            result.text = stale
+                            addHistory(instrument.displayName, expiration.second, "НЕТ СИГНАЛА", null)
+                            status.text = "ПОТОК ДАННЫХ: ПОДКЛЮЧЕН, НО ДАННЫЕ УСТАРЕЛИ"
+                            return@fold
+                        }
+                        val cfg = StrategyConfig(
+                            expirationSeconds = expiration.first,
+                            useLevels = prefs.getBoolean("useLevels", true),
+                            usePriceAction = prefs.getBoolean("usePriceAction", true),
+                            useRsi = prefs.getBoolean("useRsi", true),
+                            useTrend = prefs.getBoolean("useTrend", false),
+                            useVolatility = prefs.getBoolean("useVolatility", false),
+                        )
+                        val signal = SignalEngine.detectSignal(instrument.displayName, newSnapshot.candles, cfg)
+                        val formattedTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                            .format(Date(System.currentTimeMillis()))
+                        if (signal == null) {
+                            result.text = "НЕТ СИГНАЛА\nПара: ${instrument.displayName}\nЭкспирация: ${expiration.second}\n" +
+                                "Цена: ${"%.5f".format(Locale.US, newSnapshot.currentPrice)}\nВремя: $formattedTime"
+                            addHistory(instrument.displayName, expiration.second, "НЕТ СИГНАЛА", null)
+                        } else {
+                            result.text = "${signal.direction}\nПара: ${instrument.displayName}\nЭкспирация: ${expiration.second}\n" +
+                                "Цена: ${"%.5f".format(Locale.US, newSnapshot.currentPrice)}\n" +
+                                "Уверенность: ${signal.confidencePercent}% (не вероятность прибыли)\n" +
+                                "Время: $formattedTime\nПричины:\n${signal.reasons.joinToString("\n")}"
+                            addHistory(instrument.displayName, expiration.second, signal.direction.name, signal.confidencePercent)
+                        }
+                        status.text = "ПОДКЛЮЧЕНО\nИсточник рыночных данных: публичный Yahoo Chart"
+                    },
+                    onFailure = { error ->
+                        marketConnected = false
+                        val text = "НЕТ СИГНАЛА\nДанные недоступны: ${error.message ?: "unknown error"}"
+                        result.text = text
+                        status.text = "ПОТОК ДАННЫХ: НЕДОСТУПЕН"
+                        addHistory(instrument.displayName, expiration.second, "НЕТ СИГНАЛА", null)
+                        Toast.makeText(this, error.message, Toast.LENGTH_LONG).show()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun addHistory(symbol: String, expiration: String, resultText: String, confidence: Int?) {
+        SignalHistoryStore.add(prefs, SignalHistoryItem(
+            System.currentTimeMillis(), symbol, expiration, resultText, confidence,
+        ))
+        history.text = formatHistory()
+    }
+
+    private fun formatHistory(): String {
+        val items = SignalHistoryStore.load(prefs)
+        if (items.isEmpty()) return "Сигналов пока нет"
+        val formatter = SimpleDateFormat("MM-dd HH:mm", Locale.US)
+        return items.joinToString("\n") {
+            val confidence = it.confidencePercent?.let { value -> " · $value%" } ?: ""
+            "${formatter.format(Date(it.atMillis))} · ${it.symbol} · ${it.expirationLabel} · ${it.result}$confidence"
         }
     }
 }

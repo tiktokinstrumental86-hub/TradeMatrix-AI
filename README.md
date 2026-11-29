@@ -4,9 +4,20 @@ Android project scaffold and initial Kotlin port of the analysis rules from the 
 
 ## Pocket Option integration status
 
-The app does not claim or emulate a broker connection. No public official Pocket Option trading API or official Android SDK is integrated. The app only opens the official Pocket Option website and performs local analysis of user-supplied, closed OHLC candles. It does not receive live quotes, execute trades, authenticate accounts or access a broker session.
+The app does not claim or emulate an authenticated broker session. No public official Pocket Option trading API or official Android SDK is integrated. The app opens the official website for manual account login, but the Android app does not receive browser cookies or credentials.
+
+The alternative market-data source is the public Yahoo Chart JSON endpoint. It supplies real 1-minute OHLC history for the listed major FX pairs. It is not a Pocket Option broker feed and OTC pairs are not claimed or listed.
 
 Use of `https://pocketoption.com/` is limited to opening the official website from the device browser.
+
+## Market-data workflow
+
+- The "ПОДКЛЮЧИТЬ POCKET OPTION" button opens the official website and then checks the public market-data source.
+- The app automatically downloads and validates OHLC history; OHLC manual entry is not in the main UI.
+- Available pairs: EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, NZD/USD.
+- Available expirations: 1, 2, 3, 5 and 10 minutes. A 30-second option is omitted because the verified source supplies 1-minute candles rather than verified 30-second candles.
+- A signal is rejected if no usable connection exists or the latest candle is older than five minutes.
+- Signal history is stored locally.
 
 ## Manual workflow
 

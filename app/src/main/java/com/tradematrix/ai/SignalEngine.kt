@@ -13,6 +13,7 @@ data class Candle(val startBucket: Long, val open: Double, val high: Double, val
 data class StrategyConfig(
     val candleSeconds: Int = 60,
     val maxCandles: Int = 120,
+    val expirationSeconds: Int = 60,
     val levelLookback: Int = 60,
     val rsiPeriod: Int = 14,
     val minFactors: Int = 1,
@@ -103,11 +104,13 @@ object SignalEngine {
     }
 
     fun detectSignal(assetCode: String, candles: List<Candle>, cfg: StrategyConfig): TradeSignal? {
+        val expirationCandles = (cfg.expirationSeconds / 60).coerceIn(1, 10)
+        val requiredTrendCandles = max(11, 10 + expirationCandles)
         val minRequired = buildList {
             add(2)
             if (cfg.useLevels) add(cfg.levelLookback.coerceAtLeast(20))
             if (cfg.useRsi) add(cfg.rsiPeriod + 1)
-            if (cfg.useTrend || cfg.useVolatility) add(11)
+            if (cfg.useTrend || cfg.useVolatility) add(requiredTrendCandles)
         }.max()
         if (candles.size < minRequired || candles.size < 2) return null
         val last = candles.last(); val prev = candles[candles.lastIndex - 1]
@@ -136,13 +139,13 @@ object SignalEngine {
             if (it < 35) bull += "RSI oversold (${"%.1f".format(java.util.Locale.US, it)})"
             if (it > 65) bear += "RSI overbought (${"%.1f".format(java.util.Locale.US, it)})"
         }
-        if (cfg.useTrend && candles.size >= 11) {
-            val start = candles[candles.lastIndex - 10].close
+        if (cfg.useTrend && candles.size >= requiredTrendCandles) {
+            val start = candles[candles.lastIndex - (requiredTrendCandles - 1)].close
             if (start > 0 && last.close > start * 1.0005) bull += "short-term bullish trend (trend)"
             else if (start > 0 && last.close < start * .9995) bear += "short-term bearish trend (trend)"
         }
-        if (cfg.useVolatility && candles.size >= 11) {
-            val previous = candles.subList(candles.size - 11, candles.lastIndex)
+        if (cfg.useVolatility && candles.size >= requiredTrendCandles) {
+            val previous = candles.subList(candles.size - requiredTrendCandles, candles.lastIndex)
             val avgRange = previous.map { it.range }.average()
             if (avgRange > 0 && last.range >= avgRange * 1.5) {
                 if (last.close > last.open) bull += "volatility spike on bullish candle (volatility)"
