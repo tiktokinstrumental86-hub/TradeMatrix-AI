@@ -1,12 +1,12 @@
 # Trade Matrix AI
 
-Android application TradeMatrix-AI v1.3.0. It includes automatic Yahoo Finance polling and a separate, strictly gated Pocket Option account workflow.
+Android application TradeMatrix-AI v1.4.0. It includes independent Yahoo Finance and Pocket Option analysis engines, a strict Pocket Option verification workflow, source comparison and automatic Yahoo polling.
 
 ## Pocket Option integration status
 
 The app does not claim or emulate an authenticated broker session. No public official Pocket Option trading API or official Android SDK is integrated. The app opens the official website for manual account login, but the Android app does not receive browser cookies or credentials.
 
-The **Я ПОДКЛЮЧИЛСЯ** action checks for an app-managed authorized session obtained through a supported official mechanism. It does not infer authorization from the fact that a browser was opened, and it does not accept or store a password. Without a verified server response containing the account ID, the app reports authentication as failed and does not start an authenticated Pocket Option WebSocket.
+The **Я ВОШЁЛ В СВОЙ АККАУНТ — ПРОВЕРИТЬ ПОДКЛЮЧЕНИЕ** action checks for an app-managed authorized session obtained through a supported official mechanism. It does not infer authorization from the fact that a browser was opened, and it does not accept or store a password. Without a verified server response containing the account ID, the app reports authentication as failed and does not start an authenticated Pocket Option WebSocket.
 
 The alternative market-data source is the public Yahoo Chart JSON endpoint. It supplies real 1-minute OHLC history for the listed major FX pairs. It is not a Pocket Option broker feed and OTC pairs are not claimed or listed.
 
@@ -15,7 +15,7 @@ Use of `https://pocketoption.com/` is limited to opening the official website fr
 ## Market-data workflow
 
 - The "ПОДКЛЮЧИТЬ POCKET OPTION" button opens the official website.
-- The "Я ПОДКЛЮЧИЛСЯ" button starts the server/account verification and never claims success from local state.
+- The "Я ВОШЁЛ В СВОЙ АККАУНТ — ПРОВЕРИТЬ ПОДКЛЮЧЕНИЕ" button starts the server/account verification and never claims success from local state.
 - The app automatically downloads and validates OHLC history; OHLC manual entry is not in the main UI.
 - Available pairs: EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, NZD/USD.
 - Available expirations: 1, 2, 3, 5 and 10 minutes. A 30-second option is omitted because the verified source supplies 1-minute candles rather than verified 30-second candles.
@@ -36,7 +36,7 @@ Yahoo Finance remains an explicit fallback source. It is never represented as Po
 
 1. Press **ПОДКЛЮЧИТЬ POCKET OPTION** to open the official website in the device browser.
 2. Log in there manually. The Android app does not request or store account passwords.
-3. Return to the app and press **Я ПОДКЛЮЧИЛСЯ**.
+3. Return to the app and press **Я ВОШЁЛ В СВОЙ АККАУНТ — ПРОВЕРИТЬ ПОДКЛЮЧЕНИЕ**.
 4. The app requires a verified server response, account ID and subsequent real ticks before showing Pocket Option as the source.
 5. Choose the expiration and press **ПОЛУЧИТЬ СИГНАЛ** to analyze real source candles.
 
@@ -68,7 +68,7 @@ JAVA_HOME=/path/to/jdk-17 ./gradlew :app:assembleDebug
 
 ## Verified build
 
-- Version: 1.3.0.
+- Version: 1.4.0.
 - Unit tests: passed.
 - Android lint: passed.
 - Debug APK: built and signature verification is reported below.

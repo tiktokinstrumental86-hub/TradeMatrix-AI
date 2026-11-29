@@ -25,19 +25,34 @@ object MarketDataRepository {
     )
 
     fun fetch(instrument: Instrument): Result<MarketSnapshot> = try {
-        val url = URL("https://query2.finance.yahoo.com/v8/finance/chart/${instrument.yahooSymbol}?interval=1m&range=1d")
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            setRequestProperty("User-Agent", "TradeMatrix-AI/1.0")
+        var lastError: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                val separator = if (attempt == 0) "&" else "&"
+                val url = URL("https://query2.finance.yahoo.com/v8/finance/chart/${instrument.yahooSymbol}?interval=1m&range=1d${separator}period2=${System.currentTimeMillis() / 1000}")
+                val connection = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                    setRequestProperty("User-Agent", "TradeMatrix-AI/1.4.0")
+                    setRequestProperty("Cache-Control", "no-cache")
+                }
+                if (connection.responseCode == HttpURLConnection.HTTP_OK) {
+                    val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    val parsed = parse(instrument, body)
+                    if (parsed.isSuccess) return parsed
+                    lastError = parsed.exceptionOrNull() as? Exception
+                        ?: IllegalStateException(parsed.exceptionOrNull()?.message ?: "Invalid Yahoo response")
+                } else {
+                    lastError = IllegalStateException("Yahoo returned HTTP ${connection.responseCode}")
+                }
+                connection.disconnect()
+            } catch (e: Exception) {
+                lastError = e
+            }
+            if (attempt < 2) Thread.sleep(750L * (attempt + 1))
         }
-        if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-            Result.failure(IllegalStateException("Market source returned HTTP ${connection.responseCode}"))
-        } else {
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
-            parse(instrument, body)
-        }
+        Result.failure(IllegalStateException("Yahoo Finance unavailable after 3 attempts: ${lastError?.message ?: "unknown network error"}"))
     } catch (e: Exception) {
         Result.failure(IllegalStateException("Market source unavailable: ${e.message}", e))
     }
@@ -75,8 +90,8 @@ object MarketDataRepository {
             val meta = result.optJSONObject("meta")
             val current = meta?.optDouble("regularMarketPrice", Double.NaN)?.takeIf { it.isFinite() && it > 0 }
                 ?: candles.last().close
-            val metaTimestamp = meta?.optLong("regularMarketTime", 0L)?.takeIf { it > 0 } ?: 0L
-            val timestampMillis = if (metaTimestamp > 0) metaTimestamp * 1000 else candles.last().startBucket * 1000
+            val lastCandleTimestampMillis = candles.last().startBucket * 1000
+            val timestampMillis = lastCandleTimestampMillis
             return Result.success(MarketSnapshot(
                 instrument.displayName,
                 instrument.displayName,

@@ -96,4 +96,52 @@ class SignalEngineTest {
         val parsed = MarketDataRepository.parse(instrument, """{"chart":{"result":[]}}""")
         assertTrue(parsed.isFailure)
     }
+
+    @Test fun yahooAndPocketResultsRemainIndependent() {
+        val candles = (0..49).map { i ->
+            val close = 100.0 - i
+            Candle(i.toLong(), close, close + 0.2, close - 0.2, close)
+        }
+        val yahoo = SourceAnalysisResult(
+            Direction.CALL, 70, listOf("Yahoo RSI"), 1.1000,
+            System.currentTimeMillis(), candles.size, true, "Yahoo source",
+        )
+        val pocket = SourceAnalysisResult(
+            Direction.PUT, 68, listOf("Pocket trend"), 1.1010,
+            System.currentTimeMillis(), candles.size, true, "Pocket source",
+        )
+        assertEquals(ComparisonOutcome.CONTRADICTION, SourceComparisonEngine.compare(yahoo, pocket))
+    }
+
+    @Test fun comparisonRequiresAvailableSources() {
+        val unavailable = SourceAnalysisResult(
+            null, null, emptyList(), Double.NaN, 0, 0, false,
+            "Pocket Option не подключён",
+        )
+        val yahoo = SourceAnalysisResult(
+            Direction.CALL, 70, emptyList(), 1.1000,
+            System.currentTimeMillis(), 30, true, "Yahoo source",
+        )
+        assertEquals(
+            ComparisonOutcome.ONE_SOURCE_NOT_CONNECTED,
+            SourceComparisonEngine.compare(yahoo, unavailable),
+        )
+    }
+
+    @Test fun staleYahooBlocksEngineSignal() {
+        val candles = (0..49).map { i ->
+            Candle(i.toLong(), 100.0, 100.2, 99.8, 100.0 + i)
+        }
+        val snapshot = MarketSnapshot(
+            "EURUSD=X", "EUR/USD", 149.0, candles,
+            System.currentTimeMillis() - 10 * 60_000,
+        )
+        val result = YahooAnalysisEngine.analyze(
+            snapshot,
+            60,
+            StrategyConfig(useRsi = true, useLevels = false, usePriceAction = false),
+        )
+        assertFalse(result.available)
+        assertNull(result.direction)
+    }
 }
