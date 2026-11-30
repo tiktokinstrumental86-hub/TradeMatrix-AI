@@ -11,6 +11,7 @@ from pocketoptionapi.stable_api import PocketOption
 logging.disable(logging.CRITICAL)
 
 _lock = threading.RLock()
+_market_request_lock = threading.Lock()
 _api = None
 
 
@@ -18,93 +19,302 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
+def _find_object_end(text, start):
+    depth = 0
+    quote = None
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def _rewrite_devtools_object(text):
+    """Convert the JSON-like object notation shown by DevTools into JSON."""
+    result = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            start = index
+            index += 1
+            escaped = False
+            while index < len(text):
+                current = text[index]
+                index += 1
+                if escaped:
+                    escaped = False
+                elif current == "\\":
+                    escaped = True
+                elif current == '"':
+                    break
+            result.append(text[start:index])
+            continue
+
+        if char == "'":
+            index += 1
+            value = []
+            while index < len(text):
+                current = text[index]
+                index += 1
+                if current == "'":
+                    break
+                if current != "\\":
+                    value.append(current)
+                    continue
+                if index >= len(text):
+                    return None
+                escaped = text[index]
+                index += 1
+                replacements = {
+                    "n": "\n",
+                    "r": "\r",
+                    "t": "\t",
+                    "b": "\b",
+                    "f": "\f",
+                    "v": "\v",
+                    "0": "\0",
+                }
+                if escaped == "u" and index + 4 <= len(text):
+                    try:
+                        value.append(chr(int(text[index:index + 4], 16)))
+                        index += 4
+                    except ValueError:
+                        return None
+                elif escaped in replacements:
+                    value.append(replacements[escaped])
+                elif escaped in ("\\", "'", '"', "/"):
+                    value.append(escaped)
+                elif escaped in ("\n", "\r"):
+                    if escaped == "\r" and index < len(text) and text[index] == "\n":
+                        index += 1
+                else:
+                    value.append(escaped)
+            else:
+                return None
+            result.append(json.dumps("".join(value), ensure_ascii=False))
+            continue
+
+        if char.isalpha() or char in "_$":
+            end = index + 1
+            while end < len(text) and (text[end].isalnum() or text[end] in "_$"):
+                end += 1
+            token = text[index:end]
+            colon = end
+            while colon < len(text) and text[colon].isspace():
+                colon += 1
+            result.append(json.dumps(token) if colon < len(text) and text[colon] == ":" else token)
+            index = end
+            continue
+
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < len(text) and text[lookahead].isspace():
+                lookahead += 1
+            if lookahead < len(text) and text[lookahead] in "}]":
+                index += 1
+                continue
+
+        result.append(char)
+        index += 1
+    return "".join(result)
+
+
+def _insert_devtools_property_commas(text):
+    result = []
+    containers = []
+    quote = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            result.append(char)
+            continue
+
+        if char == '"':
+            quote = char
+        elif char == "{":
+            containers.append("{")
+        elif char == "[":
+            containers.append("[")
+        elif char in "}]":
+            if containers:
+                containers.pop()
+        elif char == "\n" and containers and containers[-1] == "{":
+            previous = len(result) - 1
+            while previous >= 0 and result[previous].isspace():
+                previous -= 1
+            following = index + 1
+            while following < len(text) and text[following].isspace():
+                following += 1
+            next_is_property = re.match(r'"(?:\\.|[^"\\])*"\s*:', text[following:]) is not None
+            if previous >= 0 and result[previous] not in "{,:" and next_is_property:
+                result.append(",")
+        result.append(char)
+    return "".join(result)
+
+
+def _parse_devtools_auth_tree(text):
+    if not re.search(r"""(?m)^\s*(?:0|"0")\s*:\s*["']auth["']\s*,?\s*$""", text):
+        return None
+    match = re.search(r"""(?m)^\s*(?:1|"1")\s*:\s*""", text)
+    if not match:
+        return None
+
+    return _parse_devtools_object(text[match.end():])
+
+
+def _parse_devtools_object(text):
+    value = text.strip()
+    if value.startswith("{"):
+        end = _find_object_end(value, 0)
+        if end is None:
+            return None
+        value = value[:end]
+    else:
+        if not re.match(r"[A-Za-z_$][\w$]*\s*:", value):
+            return None
+        value = "{" + value.rstrip(",") + "}"
+
+    rewritten = _rewrite_devtools_object(value)
+    if rewritten is None:
+        return None
+    rewritten = _insert_devtools_property_commas(rewritten)
+    try:
+        parsed = json.loads(rewritten)
+        return parsed if isinstance(parsed, dict) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _extract_auth_object(raw):
-    text = raw.strip()
+    text = (raw or "").strip().lstrip("\ufeff")
     if not text:
         return None, "Полный пакет авторизации не введён"
 
-    text = text.lstrip("\ufeff")
-    if text.startswith("42["):
-        text = text
-    else:
-        match = re.search(r'(42)\s*(\["auth"\s*,\s*\{.*\}\])', text, re.DOTALL)
-        if match:
-            text = match.group(1) + match.group(2)
-    if text.startswith("42"):
-        text = text[2:]
+    if re.match(r"^42(?=\s|\[)", text):
+        text = re.sub(r"^42\s*", "", text, count=1)
 
-    candidates = []
-    candidates.append(text)
+    parsed = None
     try:
-        direct = json.loads(text)
-        if isinstance(direct, dict):
-            if direct.get("sessionToken") or direct.get("session"):
-                return direct, None
-    except Exception:
-        pass
-    match = re.search(r'(\["auth"\s*,\s*\{.*\}\])', text, re.DOTALL)
-    if match:
-        candidates.insert(0, match.group(1))
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = _parse_devtools_auth_tree(text)
+        if parsed is None:
+            parsed = _parse_devtools_object(text)
 
-    for candidate in candidates:
+    if isinstance(parsed, list) and len(parsed) >= 2 and parsed[0] == "auth":
+        payload = parsed[1]
+    elif isinstance(parsed, dict) and parsed.get("0") == "auth":
+        payload = parsed.get("1")
+    elif isinstance(parsed, dict) and parsed.get("event") == "auth":
+        payload = parsed.get("data")
+    elif isinstance(parsed, dict):
+        payload = parsed
+    else:
+        payload = _parse_devtools_auth_tree(text)
+
+    if not isinstance(payload, dict):
+        if "..." in text or "…" in text:
+            return None, "Пакет неполный: удалите многоточие и скопируйте объект целиком"
+        return None, 'Пакет должен содержать событие Socket.IO "auth" и полный JSON-объект'
+
+    session = payload.get("sessionToken") or payload.get("session")
+    if not isinstance(session, str) or not session.strip():
+        return None, "В пакете отсутствует обязательный параметр sessionToken"
+    if session.strip() in ("...", "…", "<...>"):
+        return None, "Пакет неполный: значение sessionToken заменено многоточием"
+
+    uid = payload.get("uid")
+    if isinstance(uid, bool) or not isinstance(uid, (str, int)) or not str(uid).strip():
+        return None, "В пакете отсутствует обязательный параметр uid"
+    if str(uid).strip() in ("...", "…", "<...>"):
+        return None, "Пакет неполный: значение uid заменено многоточием"
+    return payload, None
+
+
+def _disconnect_api():
+    global _api
+    if _api is not None:
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, list) and len(parsed) >= 2 and parsed[0] == "auth":
-                payload = parsed[1]
-                if isinstance(payload, dict):
-                    return payload, None
+            _api.disconnect_websocket()
         except Exception:
             pass
-
-    return None, 'Пакет должен содержать событие Socket.IO "auth" и объект JSON'
+    _api = None
+    global_value.SSID = None
 
 
 def connect(ssid):
     global _api
     with _lock:
+        _disconnect_api()
+        global_value.connection_phase = "Проверка JSON"
+        global_value.account_id = None
         payload, parse_error = _extract_auth_object(ssid)
         if parse_error:
+            global_value.connection_phase = "Ошибка подключения"
             return _json({"ok": False, "code": "AUTH_PARSE_ERROR", "error": parse_error})
 
         session = payload.get("sessionToken") or payload.get("session")
-        if not isinstance(session, str) or not session.strip():
-            return _json({
-                "ok": False,
-                "code": "AUTH_PARSE_ERROR",
-                "error": "В пакете отсутствует обязательный параметр sessionToken",
-            })
-        uid = payload.get("uid")
-        if uid is None:
-            return _json({
-                "ok": False,
-                "code": "AUTH_PARSE_ERROR",
-                "error": "В пакете отсутствует обязательный параметр uid",
-            })
-
+        global_value.connection_phase = "Подготовка подключения"
         normalized = dict(payload)
         normalized["session"] = session
         normalized["sessionToken"] = session
-        normalized["uid"] = uid
-        if "isDemo" not in normalized:
-            current_url = str(normalized.get("currentUrl") or "")
-            normalized["isDemo"] = 0 if "/real-" in current_url or "/live-" in current_url else 1
+        normalized["uid"] = payload["uid"]
+        current_url = str(normalized.get("currentUrl") or "").lower()
+        is_demo_value = payload.get("isDemo")
+        if isinstance(is_demo_value, bool):
+            is_demo = is_demo_value
+            mode_confirmed = True
+        elif isinstance(is_demo_value, (int, float)):
+            is_demo = is_demo_value != 0
+            mode_confirmed = True
+        elif isinstance(is_demo_value, str) and is_demo_value.strip():
+            is_demo = is_demo_value.strip().lower() not in ("0", "false", "real", "live")
+            mode_confirmed = True
+        else:
+            is_demo = "/real-" not in current_url and "/live-" not in current_url
+            mode_confirmed = "/demo" in current_url or "/real-" in current_url or "/live-" in current_url
+        normalized["isDemo"] = 1 if is_demo else 0
         normalized_packet = "42" + json.dumps(["auth", normalized], ensure_ascii=False, separators=(",", ":"))
         try:
-            global_value.account_id = None
-            if _api is not None:
-                try:
-                    _api.disconnect_websocket()
-                except Exception:
-                    pass
             _api = PocketOption(normalized_packet)
+            global_value.connection_phase = "Подключение WebSocket"
             ok, error = _api.connect()
             if not ok:
                 reason = str(error or "")
                 code = "AUTH_REJECTED" if "Unauthorized" in reason or "rejected" in reason.lower() or "auth" in reason.lower() else "WEBSOCKET_CONNECT_ERROR"
                 if "timeout" in reason.lower():
                     code = "AUTH_TIMEOUT"
-                return _json({"ok": False, "code": code, "error": reason or "Pocket Option отклонила сеанс"})
+                _disconnect_api()
+                global_value.connection_phase = "Ошибка подключения"
+                message = (
+                    "Сервер отклонил авторизацию. Проверьте DEMO-сессию и вставьте свежий пакет."
+                    if code == "AUTH_REJECTED"
+                    else "Не удалось подключиться к WebSocket Pocket Option."
+                )
+                return _json({"ok": False, "code": code, "error": message})
 
+            global_value.connection_phase = "Получение данных"
             deadline = time.time() + 12
             while time.time() < deadline:
                 if _api.check_connect() and _api.is_time_synced():
@@ -112,8 +322,12 @@ def connect(ssid):
                 time.sleep(0.1)
 
             if not _api.check_connect():
+                _disconnect_api()
+                global_value.connection_phase = "Ошибка подключения"
                 return _json({"ok": False, "code": "AUTH_TIMEOUT", "error": "Pocket Option не подтвердила авторизацию за отведённое время"})
             if not _api.is_time_synced():
+                _disconnect_api()
+                global_value.connection_phase = "Ошибка подключения"
                 return _json({"ok": False, "code": "ENGINE_IO_ERROR", "error": "Pocket Option не подтвердила синхронизацию времени"})
 
             deadline = time.time() + 8
@@ -123,9 +337,16 @@ def connect(ssid):
                 if assets:
                     break
                 time.sleep(0.1)
+            if not assets:
+                _disconnect_api()
+                global_value.connection_phase = "Ошибка подключения"
+                return _json({"ok": False, "code": "MARKET_DATA_UNAVAILABLE", "error": "Авторизация подтверждена, но каталог рыночных данных не получен"})
 
             account_id = getattr(global_value, "account_id", None)
-            account_type = "REAL" if not normalized.get("isDemo") else "DEMO"
+            account_type = (
+                ("DEMO" if is_demo else "REAL")
+                if mode_confirmed else "UNKNOWN"
+            )
             return _json({
                 "ok": True,
                 "account_id": str(account_id) if account_id is not None else None,
@@ -137,19 +358,24 @@ def connect(ssid):
                 "assets": assets,
             })
         except Exception as exc:
-            return _json({"ok": False, "code": "PYTHON_BRIDGE_ERROR", "error": str(exc)})
+            _disconnect_api()
+            global_value.connection_phase = "Ошибка подключения"
+            return _json({"ok": False, "code": "PYTHON_BRIDGE_ERROR", "error": f"Ошибка подключения ({type(exc).__name__})"})
+
+
+def connection_phase():
+    return _json({"phase": global_value.connection_phase})
+
+
+def mark_connected():
+    global_value.connection_phase = "Подключено"
+    return _json({"ok": True})
 
 
 def disconnect():
-    global _api
     with _lock:
-        if _api is None:
-            return _json({"ok": True})
-        try:
-            _api.disconnect_websocket()
-        except Exception:
-            pass
-        _api = None
+        _disconnect_api()
+        global_value.connection_phase = "Отключено"
     return _json({"ok": True})
 
 
@@ -160,10 +386,19 @@ def subscribe(asset, period):
         if not _api.check_connect():
             return _json({"ok": False, "error": "Pocket Option connection is lost"})
         try:
-            ok = _api.subscribe(str(asset), int(period))
-            return _json({"ok": bool(ok)})
+            symbol = str(asset)
+            asset_info = _api.get_assets().get(symbol)
+            if not asset_info or not asset_info.get("is_available"):
+                return _json({"ok": False, "error": "Инструмент недоступен в текущем каталоге Pocket Option"})
+            ok = _api.subscribe(symbol, int(period))
+            return _json({
+                "ok": bool(ok),
+                "symbol": symbol,
+                "asset_id": str(asset_info.get("id")) if asset_info.get("id") is not None else None,
+                "is_otc": symbol.lower().endswith("_otc"),
+            })
         except Exception as exc:
-            return _json({"ok": False, "error": str(exc)})
+            return _json({"ok": False, "error": f"Subscription failed ({type(exc).__name__})"})
 
 
 def deals():
@@ -180,7 +415,7 @@ def deals():
                 "pending": _api.get_pending_deals(),
             })
         except Exception as exc:
-            return _json({"ok": False, "error": str(exc)})
+            return _json({"ok": False, "error": f"Deal status unavailable ({type(exc).__name__})"})
 
 
 def status():
@@ -207,33 +442,92 @@ def status():
                 "assets": _api.get_assets(),
             })
         except Exception as exc:
-            return _json({"ok": False, "error": str(exc)})
+            return _json({"ok": False, "error": f"Connection status unavailable ({type(exc).__name__})"})
+
+
+def quote(asset):
+    with _lock:
+        api = _api
+    if api is None:
+        return _json({"ok": False, "connected": False, "phase": global_value.connection_phase})
+    try:
+        if not api.check_connect():
+            return _json({"ok": False, "connected": False, "phase": global_value.connection_phase})
+        symbol = str(asset)
+        ticks = api.get_realtime_ticks(symbol, limit=1)
+        if not ticks:
+            return _json({
+                "ok": False,
+                "connected": True,
+                "time_synced": bool(api.is_time_synced()),
+                "symbol": symbol,
+                "phase": global_value.connection_phase,
+            })
+        timestamp, price = ticks[-1]
+        if not isinstance(timestamp, (int, float)) or not isinstance(price, (int, float)):
+            return _json({"ok": False, "connected": True, "symbol": symbol, "phase": global_value.connection_phase})
+        asset_info = api.get_assets().get(symbol, {})
+        return _json({
+            "ok": True,
+            "connected": True,
+            "time_synced": bool(api.is_time_synced()),
+            "symbol": symbol,
+            "asset_id": str(asset_info.get("id")) if asset_info.get("id") is not None else None,
+            "is_otc": symbol.lower().endswith("_otc"),
+            "timestamp": float(timestamp),
+            "price": float(price),
+            "server_timestamp": api.get_server_timestamp(),
+            "phase": global_value.connection_phase,
+        })
+    except Exception as exc:
+        return _json({"ok": False, "connected": False, "phase": global_value.connection_phase, "error": f"Quote unavailable ({type(exc).__name__})"})
 
 
 def market(asset, period, offset, count_request):
     with _lock:
-        if _api is None:
-            return _json({"ok": False, "error": "Not connected"})
-        if not _api.check_connect():
-            return _json({"ok": False, "error": "Pocket Option connection is lost"})
-        if not _api.is_time_synced():
-            return _json({"ok": False, "error": "Pocket Option time synchronization is unavailable"})
+        api = _api
+    if api is None:
+        return _json({"ok": False, "connected": False, "error": "Not connected"})
+    if not api.check_connect():
+        return _json({"ok": False, "connected": False, "error": "Pocket Option connection is lost"})
+    if not api.is_time_synced():
+        return _json({"ok": False, "connected": True, "time_synced": False, "error": "Pocket Option time synchronization is unavailable"})
+    with _market_request_lock:
         try:
-            ticks = _api.get_realtime_ticks(str(asset), limit=500)
-            candles = _api.get_historical_candles(
-                str(asset),
+            symbol = str(asset)
+            candles = api.get_historical_candles(
+                symbol,
                 int(period),
                 offset=int(offset),
                 count_request=int(count_request),
             )
+            ticks = api.get_realtime_ticks(symbol, limit=500)
+            asset_info = api.get_assets().get(symbol, {})
+            if not ticks and not candles:
+                return _json({
+                    "ok": False,
+                    "connected": bool(api.check_connect()),
+                    "time_synced": bool(api.is_time_synced()),
+                    "symbol": symbol,
+                    "period": int(period),
+                    "error": "Pocket Option не предоставила рыночные данные для выбранного инструмента",
+                })
             return _json({
                 "ok": True,
-                "connected": bool(_api.check_connect()),
-                "time_synced": bool(_api.is_time_synced()),
-                "server_timestamp": _api.get_server_timestamp(),
+                "connected": bool(api.check_connect()),
+                "time_synced": bool(api.is_time_synced()),
+                "symbol": symbol,
+                "asset_id": str(asset_info.get("id")) if asset_info.get("id") is not None else None,
+                "is_otc": symbol.lower().endswith("_otc"),
+                "period": int(period),
+                "server_timestamp": api.get_server_timestamp(),
                 "ticks": [[float(t[0]), float(t[1])] for t in ticks],
                 "candles": candles or [],
             })
         except Exception as exc:
-            return _json({"ok": False, "error": str(exc)})
+            return _json({
+                "ok": False,
+                "connected": bool(api.check_connect()),
+                "error": f"Market data request failed ({type(exc).__name__})",
+            })
 

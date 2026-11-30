@@ -28,6 +28,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("tradematrix_v14", MODE_PRIVATE) }
     private val executor = Executors.newSingleThreadExecutor()
+    private val connectionProgressExecutor = Executors.newSingleThreadExecutor()
+    private val quoteExecutor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
 
     private lateinit var pairSpinner: Spinner
@@ -45,21 +47,54 @@ class MainActivity : Activity() {
     private var pocketTimeSynced = false
     private var pocketServerTimestamp = 0L
     private var pocketState = PocketConnectionState.DISCONNECTED
-    private var pocketLatestPrice: Double? = null
-    private var pocketLatestTimestamp = 0L
-    private val pocketCandles = mutableListOf<Candle>()
+    private var pocketSnapshot: MarketSnapshot? = null
     private var signalExpiresMillis = 0L
     private var signalEndPrice: Double? = null
     private var signalResultChecked = false
     private var serverTimeConfirmedMillis = 0L
     private var localTimeConfirmedMillis = 0L
     private var refreshTick = 0
+    private var connectionAttemptActive = false
+    private var phaseQueryRunning = false
+    private var quoteQueryRunning = false
+    private var marketGeneration = 0
+
+    private val pocketLatestPrice: Double?
+        get() = pocketSnapshot?.currentPrice
+
+    private val pocketLatestTimestamp: Long
+        get() = pocketSnapshot?.timestampMillis?.div(1000) ?: 0L
+
+    private val pocketCandles: List<Candle>
+        get() = pocketSnapshot?.candles.orEmpty()
+
+    private val connectionPhasePoll = object : Runnable {
+        override fun run() {
+            if (!connectionAttemptActive || phaseQueryRunning) return
+            phaseQueryRunning = true
+            connectionProgressExecutor.execute {
+                val phase = try {
+                    PocketPythonBridge.connectionPhase()
+                } catch (_: Exception) {
+                    ""
+                }
+                handler.post {
+                    phaseQueryRunning = false
+                    if (connectionAttemptActive && phase.isNotBlank()) {
+                        pocketStatus.text = "Состояние: $phase"
+                        handler.postDelayed(this, 350)
+                    }
+                }
+            }
+        }
+    }
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
             if (pocketAccountConfirmed) {
                 refreshTick++
-                if (refreshTick % 15 == 0) refreshPocketMarket(showErrors = false)
+                refreshPocketQuote()
+                if (refreshTick % 60 == 0) refreshPocketMarket(showErrors = false)
                 if (refreshTick % 5 == 0) refreshDealStatus()
             }
             updateSignalCountdown()
@@ -118,7 +153,8 @@ class MainActivity : Activity() {
             setPadding(20, 16, 20, 16)
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
         }
         content.addView(ssidInput)
         content.addView(Button(this).apply {
@@ -179,6 +215,8 @@ class MainActivity : Activity() {
         pairSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 prefs.edit().putInt("selectedPair", position).apply()
+                marketGeneration++
+                pocketSnapshot = null
                 if (pocketAccountConfirmed) subscribePocketPair()
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -188,7 +226,8 @@ class MainActivity : Activity() {
                 MarketDataRepository.expirations.getOrNull(position)?.first?.let {
                     prefs.edit().putInt("expirationSeconds", it).apply()
                 }
-                if (pocketAccountConfirmed) subscribePocketPair()
+                pocketSnapshot = pocketSnapshot?.copy(expirationSeconds = currentExpiration().first)
+                if (pocketAccountConfirmed) refreshPocketMarket(showErrors = false)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
@@ -201,6 +240,9 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(refreshRunnable)
+        handler.removeCallbacks(connectionPhasePoll)
+        connectionAttemptActive = false
+        ssidInput.text?.clear()
         executor.execute {
             try {
                 PocketPythonBridge.disconnect()
@@ -208,6 +250,8 @@ class MainActivity : Activity() {
                 // Best-effort disconnect; no trading or order operations are used.
             }
         }
+        connectionProgressExecutor.shutdownNow()
+        quoteExecutor.shutdownNow()
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -229,12 +273,18 @@ class MainActivity : Activity() {
 
     private fun verifyPocketAccount() {
         val ssid = ssidInput.text?.toString()?.trim().orEmpty()
+        ssidInput.text?.clear()
         if (ssid.isBlank()) {
-            pocketStatus.text = "Состояние: ОЖИДАНИЕ АВТОРИЗАЦИИ\nВставьте полный пакет авторизации. Пароль не запрашивается."
+            pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nВставьте полный пакет авторизации."
             return
         }
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
-        pocketStatus.text = "Состояние: ПРОВЕРКА АККАУНТА\nPocketOptionApi подтверждает авторизацию через WebSocket…"
+        pocketAccountConfirmed = false
+        pocketAccountId = null
+        connectionAttemptActive = true
+        pocketStatus.text = "Состояние: Проверка JSON"
+        handler.removeCallbacks(connectionPhasePoll)
+        handler.postDelayed(connectionPhasePoll, 250)
         executor.execute {
             val result = try {
                 PocketPythonBridge.connect(ssid)
@@ -246,15 +296,17 @@ class MainActivity : Activity() {
                 }
             }
             handler.post {
+                connectionAttemptActive = false
+                handler.removeCallbacks(connectionPhasePoll)
                 if (result.optBoolean("ok", false)) {
                     pocketAccountConfirmed = true
                     pocketAccountId = result.optString("account_id").takeIf { it.isNotBlank() }
                     pocketAccountType = result.optString("account_type", "—")
                     pocketTimeSynced = result.optBoolean("time_synced", false)
                     pocketServerTimestamp = result.optLong("server_timestamp", 0L).let { if (it > 1_000_000_000_000) it else it * 1000 }
-                    pocketState = PocketConnectionState.ACCOUNT_CONFIRMED
+                    pocketState = PocketConnectionState.RECEIVING_QUOTES
                     loadPocketAssets(result.optJSONObject("assets"))
-                    updatePocketStatus("Сервер подтвердил авторизацию")
+                    updatePocketStatus("Авторизация подтверждена сервером; получение рыночных данных")
                     subscribePocketPair()
                 } else {
                     pocketAccountConfirmed = false
@@ -299,23 +351,31 @@ class MainActivity : Activity() {
     private fun subscribePocketPair() {
         val symbol = pocketSymbol()
         if (symbol.isBlank()) return
-        val period = currentExpiration().first
+        val period = MarketDataRepository.CANDLE_PERIOD_SECONDS
+        val generation = marketGeneration
+        pocketState = PocketConnectionState.RECEIVING_QUOTES
+        updatePocketStatus("Синхронизация выбранного инструмента…")
         executor.execute {
             val result = try {
                 PocketPythonBridge.subscribe(symbol, period)
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
-                    put("error", error.message ?: "Subscription failed")
+                    put("error", "Не удалось подписаться на рыночные данные")
                 }
             }
             handler.post {
+                if (generation != marketGeneration || symbol != pocketSymbol()) return@post
                 if (result.optBoolean("ok", false)) {
-                    pocketState = PocketConnectionState.CONNECTED
-                    updatePocketStatus("PocketOptionApi подписан на $symbol")
+                    pocketState = PocketConnectionState.RECEIVING_QUOTES
+                    updatePocketStatus("Получение актуальной цены и свечей")
                     refreshPocketMarket(showErrors = false)
                 } else {
-                    pocketState = PocketConnectionState.ERROR
+                    pocketState = if (result.optString("error").contains("disconnected", true)) {
+                        PocketConnectionState.RECONNECTING
+                    } else {
+                        PocketConnectionState.ERROR
+                    }
                     pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
                         result.optString("error", "Не удалось подписаться на котировки")
                 }
@@ -324,6 +384,7 @@ class MainActivity : Activity() {
     }
 
     private fun updatePocketStatus(detail: String) {
+        val snapshot = pocketSnapshot
         val stateText = when (pocketState) {
             PocketConnectionState.DISCONNECTED -> "НЕ ПОДКЛЮЧЕНО"
             PocketConnectionState.WAITING_AUTHORIZATION -> "ОЖИДАНИЕ АВТОРИЗАЦИИ"
@@ -337,36 +398,29 @@ class MainActivity : Activity() {
             PocketConnectionState.RECONNECTING -> "ПЕРЕПОДКЛЮЧЕНИЕ"
             PocketConnectionState.ERROR -> "ОШИБКА ПОДКЛЮЧЕНИЯ"
         }
-        val connected = pocketAccountConfirmed && (
-            pocketState == PocketConnectionState.CONNECTED ||
-                pocketState == PocketConnectionState.RECEIVING_QUOTES
-            )
+        val connected = pocketAccountConfirmed &&
+            pocketTimeSynced &&
+            pocketState == PocketConnectionState.CONNECTED &&
+            snapshot?.currentPrice != null &&
+            snapshot.candles.size >= 2 &&
+            snapshot.timestampMillis > 0 &&
+            System.currentTimeMillis() - snapshot.timestampMillis <= MarketDataRepository.MAX_QUOTE_AGE_MILLIS
         val quotes = pocketLatestPrice != null &&
             pocketLatestTimestamp > 0 &&
-            (System.currentTimeMillis() - pocketLatestTimestampMillis()).coerceAtLeast(0) <= 5 * 60_000
-        val serverMillis = serverTimeMillis()
-        val localMillis = System.currentTimeMillis()
-        val timeDelta = if (pocketTimeSynced && serverMillis > 0) {
-            kotlin.math.abs(serverMillis - localMillis) / 1000
-        } else null
+            (System.currentTimeMillis() - pocketLatestTimestampMillis()) in 0..MarketDataRepository.MAX_QUOTE_AGE_MILLIS
+        val instrument = currentInstrument()
+        val assetInfo = pocketAssets[instrument.symbol]
         pocketStatus.text =
             "POCKET OPTION: ${if (connected) "CONNECTED" else "DISCONNECTED"}\n" +
-            "POCKET OPTION CONNECTION\n" +
             "Состояние: $stateText\n" +
-            "Тип аккаунта: $pocketAccountType\n" +
-            "DEMO / REAL: $pocketAccountType\n" +
-            "ID аккаунта: ${pocketAccountId ?: "не получен сервером"}\n" +
-            "Авторизация: ${if (pocketAccountConfirmed) "CONFIRMED" else "NOT CONFIRMED"}\n" +
-            "WebSocket: ${if (connected) "CONNECTED" else "DISCONNECTED"}\n" +
-            "ASSETS: ${if (pocketAssets.isNotEmpty()) "SYNCHRONIZED" else "MANUAL SELECTION"}\n" +
-            "EXPIRATION: MANUAL SELECTION\n" +
-            "Котировки: ${if (quotes) "RECEIVING" else "UNAVAILABLE"}\n" +
-            "Последняя котировка: ${pocketLatestPrice?.let { "%.5f".format(Locale.US, it) } ?: "—"}\n" +
-            "Последнее обновление: ${if (pocketLatestTimestamp > 0) formatMillis(pocketLatestTimestampMillis()) else "—"}\n" +
-            "Синхронизация времени: ${if (pocketTimeSynced) "CONFIRMED" else "NOT CONFIRMED"}\n" +
-            "SERVER TIME: ${if (pocketTimeSynced) formatMillis(serverMillis) else "NOT SYNCHRONIZED"}\n" +
-            "LOCAL TIME: ${formatMillis(localMillis)}\n" +
-            "TIME DIFFERENCE: ${timeDelta?.let { "$it sec" } ?: "—"}\n" +
+            "Авторизация: ${if (pocketAccountConfirmed) "подтверждена" else "не подтверждена"} · " +
+            "Аккаунт: $pocketAccountType\n" +
+            "WebSocket: ${if (pocketAccountConfirmed && pocketState != PocketConnectionState.RECONNECTING && pocketState != PocketConnectionState.ERROR) "подключён" else "отключён"} · " +
+            "DEMO: ${if (pocketAccountType == "DEMO") "да" else "не подтверждён"}\n" +
+            "Инструмент: ${instrument.displayName} · ${if (instrument.isOtc) "OTC" else "обычный"} · " +
+            "ID: ${assetInfo?.optString("id")?.takeIf { it.isNotBlank() } ?: "—"}\n" +
+            "Экспирация: ${currentExpiration().second}\n" +
+            "Цена: ${if (quotes) validPrice(pocketLatestPrice ?: Double.NaN) else "ожидание котировки"}\n" +
             "$detail"
     }
 
@@ -386,26 +440,47 @@ class MainActivity : Activity() {
             return
         }
         val symbol = pocketSymbol()
-        val period = currentExpiration().first
+        val period = MarketDataRepository.CANDLE_PERIOD_SECONDS
+        val expirationSeconds = currentExpiration().first
+        val generation = marketGeneration
+        pocketState = PocketConnectionState.RECEIVING_QUOTES
+        updatePocketStatus("Получение свечей и рыночных обновлений…")
         executor.execute {
             val result = try {
-                PocketPythonBridge.subscribe(symbol, period)
-                PocketPythonBridge.market(symbol, period, 45000, 1)
+                val subscribed = PocketPythonBridge.subscribe(symbol, period)
+                if (!subscribed.optBoolean("ok", false)) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", subscribed.optString("error", "Не удалось подписаться на котировки"))
+                    }
+                } else {
+                    PocketPythonBridge.market(symbol, period, 120, 1)
+                }
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
-                    put("error", error.message ?: "Market request failed")
+                    put("error", "Не удалось получить рыночные данные")
                 }
             }
             handler.post {
-                if (result.optBoolean("ok", false)) {
-                    pocketTimeSynced = result.optBoolean("time_synced", pocketTimeSynced)
+                if (generation != marketGeneration || symbol != pocketSymbol() || expirationSeconds != currentExpiration().first) {
+                    onComplete?.invoke()
+                    return@post
+                }
+                if (result.optBoolean("ok", false) &&
+                    result.optString("symbol") == symbol &&
+                    result.optInt("period", -1) == period &&
+                    result.optBoolean("connected", false) &&
+                    result.optBoolean("time_synced", false)
+                ) {
+                    pocketTimeSynced = true
                     pocketServerTimestamp = result.optLong("server_timestamp", pocketServerTimestamp)
-                    pocketCandles.clear()
-                    val candles = result.optJSONArray("candles")
-                    if (candles != null) {
-                        for (i in 0 until candles.length()) {
-                            val candle = candles.optJSONObject(i) ?: continue
+                    val candles = mutableListOf<Candle>()
+                    val ticks = mutableListOf<MarketTick>()
+                    val candleArray = result.optJSONArray("candles")
+                    if (candleArray != null) {
+                        for (i in 0 until candleArray.length()) {
+                            val candle = candleArray.optJSONObject(i) ?: continue
                             val time = candle.optLong("time", candle.optLong("timestamp", 0L))
                             val open = candle.optDouble("open", Double.NaN)
                             val high = candle.optDouble("high", Double.NaN)
@@ -415,39 +490,124 @@ class MainActivity : Activity() {
                                 low.isFinite() && close.isFinite() && open > 0 &&
                                 high >= low && close > 0
                             ) {
-                                pocketCandles += Candle(time, open, high, low, close)
+                                candles += Candle(normalizeSeconds(time), open, high, low, close)
                             }
                         }
-                        while (pocketCandles.size > 120) pocketCandles.removeAt(0)
                     }
-                    val ticks = result.optJSONArray("ticks")
-                    if (ticks != null && ticks.length() > 0) {
-                        val last = ticks.optJSONArray(ticks.length() - 1)
-                        if (last != null) {
-                            val rawTimestamp = last.optLong(0)
-                            pocketLatestTimestamp = if (rawTimestamp > 1_000_000_000_000L) rawTimestamp / 1000 else rawTimestamp
-                            pocketLatestPrice = last.optDouble(1, Double.NaN).takeIf { it.isFinite() && it > 0 }
+                    val tickArray = result.optJSONArray("ticks")
+                    if (tickArray != null) {
+                        for (i in 0 until tickArray.length()) {
+                            val tick = tickArray.optJSONArray(i) ?: continue
+                            val time = normalizeSeconds(tick.optLong(0))
+                            val price = tick.optDouble(1, Double.NaN)
+                            if (time > 0 && price.isFinite() && price > 0) {
+                                ticks += MarketTick(time, price)
+                            }
                         }
                     }
-                    if (pocketLatestTimestamp <= 0 && pocketCandles.isNotEmpty()) {
-                        pocketLatestTimestamp = pocketCandles.last().startBucket
-                        pocketLatestPrice = pocketCandles.last().close
-                    }
-                    pocketState = if (pocketCandles.isNotEmpty() && pocketLatestPrice != null) {
-                        PocketConnectionState.RECEIVING_QUOTES
+                    val instrument = currentInstrument()
+                    val snapshot = MarketSnapshot(
+                        symbol = symbol,
+                        displayName = instrument.displayName,
+                        assetId = result.optString("asset_id").takeIf { it.isNotBlank() }
+                            ?: pocketAssets[symbol]?.optString("id")?.takeIf { it.isNotBlank() },
+                        isOtc = result.optBoolean("is_otc", instrument.isOtc),
+                        expirationSeconds = expirationSeconds,
+                        currentPrice = null,
+                        candles = candles.sortedBy { it.startBucket }.distinctBy { it.startBucket }.takeLast(120),
+                        ticks = ticks.sortedBy { it.timestampSeconds }.distinctBy { it.timestampSeconds }.takeLast(500),
+                        timestampMillis = 0L,
+                        technicalIndicators = MarketSnapshot.indicators(candles),
+                    )
+                    pocketSnapshot = snapshot.ticks.lastOrNull()?.let {
+                        snapshot.withTick(it, MarketDataRepository.CANDLE_PERIOD_SECONDS)
+                    } ?: snapshot
+                    if (pocketSnapshot?.currentPrice != null && isSnapshotFresh(pocketSnapshot)) {
+                        pocketState = PocketConnectionState.CONNECTED
                     } else {
-                        PocketConnectionState.CONNECTED
+                        pocketState = PocketConnectionState.RECEIVING_QUOTES
                     }
-                    updatePocketStatus("Реальные котировки и свечи Pocket Option обновлены")
+                    updatePocketStatus("Данные Pocket Option синхронизированы")
                 } else {
-                    pocketState = PocketConnectionState.ERROR
-                    pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
-                        result.optString("error", "PocketOptionApi не получил рыночные данные")
-                    if (showErrors) Toast.makeText(this, result.optString("error"), Toast.LENGTH_LONG).show()
+                    pocketState = when {
+                        !pocketAccountConfirmed -> PocketConnectionState.ERROR
+                        !result.optBoolean("connected", false) -> PocketConnectionState.RECONNECTING
+                        else -> PocketConnectionState.RECEIVING_QUOTES
+                    }
+                    pocketStatus.text = "POCKET OPTION: DISCONNECTED\nСостояние: " +
+                        "${if (pocketState == PocketConnectionState.RECONNECTING) "ПЕРЕПОДКЛЮЧЕНИЕ" else "ОЖИДАНИЕ РЫНОЧНЫХ ДАННЫХ"}\n" +
+                        "Для выбранного инструмента данные пока недоступны"
+                    if (showErrors) Toast.makeText(this, "Не удалось получить актуальные данные Pocket Option", Toast.LENGTH_LONG).show()
                 }
                 onComplete?.invoke()
             }
         }
+    }
+
+    private fun refreshPocketQuote() {
+        if (!pocketAccountConfirmed || quoteQueryRunning) return
+        quoteQueryRunning = true
+        val symbol = pocketSymbol()
+        val generation = marketGeneration
+        quoteExecutor.execute {
+            val result = try {
+                PocketPythonBridge.quote(symbol)
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            handler.post {
+                quoteQueryRunning = false
+                if (!pocketAccountConfirmed || generation != marketGeneration || symbol != pocketSymbol()) return@post
+                if (!result.optBoolean("connected", false)) {
+                    pocketState = PocketConnectionState.RECONNECTING
+                    updatePocketStatus("Восстановление соединения Pocket Option…")
+                    return@post
+                }
+                pocketTimeSynced = result.optBoolean("time_synced", pocketTimeSynced)
+                if (!result.optBoolean("ok", false) || result.optString("symbol") != symbol) {
+                    pocketState = PocketConnectionState.RECEIVING_QUOTES
+                    updatePocketStatus("Ожидание обновления цены Pocket Option…")
+                    return@post
+                }
+                val timestamp = normalizeSeconds(result.optLong("timestamp", 0L))
+                val price = result.optDouble("price", Double.NaN)
+                if (timestamp <= 0 || !price.isFinite() || price <= 0) return@post
+
+                val current = pocketSnapshot
+                val instrument = currentInstrument()
+                val base = if (current?.symbol == symbol) current else MarketSnapshot(
+                    symbol = symbol,
+                    displayName = instrument.displayName,
+                    assetId = result.optString("asset_id").takeIf { it.isNotBlank() }
+                        ?: pocketAssets[symbol]?.optString("id")?.takeIf { it.isNotBlank() },
+                    isOtc = result.optBoolean("is_otc", instrument.isOtc),
+                    expirationSeconds = currentExpiration().first,
+                    currentPrice = null,
+                    candles = emptyList(),
+                    ticks = emptyList(),
+                    timestampMillis = 0L,
+                    technicalIndicators = emptyMap(),
+                )
+                pocketSnapshot = base.withTick(
+                    MarketTick(timestamp, price),
+                    MarketDataRepository.CANDLE_PERIOD_SECONDS,
+                )
+                pocketState = if (isSnapshotFresh(pocketSnapshot)) {
+                    PocketConnectionState.CONNECTED
+                } else {
+                    PocketConnectionState.RECEIVING_QUOTES
+                }
+                updatePocketStatus("Цена обновляется из WebSocket Pocket Option")
+            }
+        }
+    }
+
+    private fun isSnapshotFresh(snapshot: MarketSnapshot?): Boolean {
+        if (!pocketTimeSynced || snapshot == null || snapshot.currentPrice == null ||
+            snapshot.candles.size < 2 || snapshot.timestampMillis <= 0
+        ) return false
+        val age = System.currentTimeMillis() - snapshot.timestampMillis
+        return age in 0..MarketDataRepository.MAX_QUOTE_AGE_MILLIS
     }
 
     private fun requestPocketSignal() {
@@ -460,13 +620,11 @@ class MainActivity : Activity() {
         val instrument = currentInstrument()
         val expiration = currentExpiration()
         val result = PocketAnalysisEngine.analyze(
-            instrument.displayName,
+            pocketSnapshot,
+            instrument.symbol,
             pocketState == PocketConnectionState.RECEIVING_QUOTES ||
                 pocketState == PocketConnectionState.CONNECTED,
             pocketAccountConfirmed,
-            pocketCandles,
-            pocketLatestPrice,
-            pocketLatestTimestamp,
             expiration.first,
             strategyConfig(),
         )
@@ -591,13 +749,17 @@ class MainActivity : Activity() {
         if (timestampMillis <= 0) "—"
         else SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(timestampMillis))
 
-    private fun normalizeMillis(timestamp: Long): Long =
-        if (timestamp in 1_000_000_000_000..Long.MAX_VALUE) timestamp else timestamp * 1000
+    private fun normalizeSeconds(timestamp: Long): Long =
+        if (timestamp >= 1_000_000_000_000L) timestamp / 1000 else timestamp
 
-    private fun pocketLatestTimestampMillis(): Long = normalizeMillis(pocketLatestTimestamp)
+    private fun pocketLatestTimestampMillis(): Long = pocketSnapshot?.timestampMillis ?: 0L
 
     private fun serverTimeMillis(): Long =
-        if (pocketServerTimestamp <= 0) 0L else normalizeMillis(pocketServerTimestamp)
+        if (pocketServerTimestamp <= 0) 0L else if (pocketServerTimestamp >= 1_000_000_000_000L) {
+            pocketServerTimestamp
+        } else {
+            pocketServerTimestamp * 1000
+        }
 
     private fun addHistory(item: SignalHistoryItem) {
         SignalHistoryStore.add(prefs, item)

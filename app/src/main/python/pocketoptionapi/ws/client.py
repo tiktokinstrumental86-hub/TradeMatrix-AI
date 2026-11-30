@@ -3,7 +3,6 @@ from datetime import datetime, timedelta, timezone
 from collections import deque
 from email.utils import parsedate_to_datetime
 import websockets
-from websockets.exceptions import WebSocketException
 import json
 import logging
 import ssl
@@ -13,7 +12,6 @@ import pocketoptionapi.global_value as global_value
 from pocketoptionapi.constants import REGION
 from pocketoptionapi.ws.objects.time_sync import TimeSynchronizer
 from typing import Optional, Dict, Any, List
-import backoff
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +42,9 @@ class WebsocketClient:
         self.url: Optional[str] = None
         self.connected = global_value.websocket_is_connected
         self.reconnect_attempts = 0
-        self.max_reconnect_attempts = 5
         self.base_delay = 1
+        self._shutdown_requested = False
+        self._subscribed_market = None
 
         self._order_event = asyncio.Event()
         self.orders_data = {}
@@ -75,10 +74,17 @@ class WebsocketClient:
 
             self.auth_payload = dict(event[1])
             session = self.auth_payload.get("sessionToken") or self.auth_payload.get("session")
-            if not isinstance(session, str) or not session:
+            if not isinstance(session, str) or not session.strip() or session.strip() in ("...", "…", "<...>"):
                 raise ValueError("Missing sessionToken")
             self.session = session
             uid = self.auth_payload.get("uid")
+            if (
+                isinstance(uid, bool)
+                or not isinstance(uid, (str, int))
+                or not str(uid).strip()
+                or str(uid).strip() in ("...", "…", "<...>")
+            ):
+                raise ValueError("Missing uid")
             try:
                 self.uid = int(uid) if isinstance(uid, str) and uid.isdigit() else uid
             except (TypeError, ValueError):
@@ -93,19 +99,11 @@ class WebsocketClient:
                 current_url = str(self.auth_payload.get("currentUrl") or "").lower()
                 self.is_demo = "/real-" not in current_url and "/live-" not in current_url
 
-            logger.info(
-                "SSID parsed: %s mode, uid=%s, session_len=%d",
-                "DEMO" if self.is_demo else "REAL",
-                self.uid,
-                len(self.session),
-            )
+            logger.info("Auth packet parsed for %s mode", "DEMO" if self.is_demo else "REAL")
 
-        except Exception as e:
-            logger.warning("Error parsing auth packet: %s", e)
-            self.is_demo = True
-            self.uid = None
-            self.session = ""
-            self.auth_payload = {}
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            logger.warning("Error parsing auth packet (%s)", type(error).__name__)
+            raise ValueError("Invalid Pocket Option auth packet") from None
 
     def _build_auth_message(self) -> str:
         """Serialize the original auth object without exposing it in logs."""
@@ -120,20 +118,18 @@ class WebsocketClient:
     # Connection
     # ------------------------------------------------------------------
 
-    @backoff.on_exception(
-        backoff.expo,
-        (WebSocketException, ConnectionError),
-        max_tries=5,
-        max_time=30,
-    )
     async def websocket_listener(self, ws):
         try:
             async for message in ws:
                 await self.on_message(message)
         except Exception as e:
-            logger.error(f"websocket_listener error: {e}")
-            global_value.websocket_is_connected = False
+            logger.error("websocket_listener error (%s)", type(e).__name__)
             raise
+        finally:
+            global_value.websocket_is_connected = False
+            self._subscribed_market = None
+            if not self._shutdown_requested and not global_value.check_websocket_if_error:
+                global_value.connection_phase = "Переподключение"
 
     async def send_ping(self, ws):
         ping_interval = 20
@@ -151,6 +147,7 @@ class WebsocketClient:
                     except Exception as e:
                         logger.error(f"Ping error: {e}")
                         global_value.websocket_is_connected = False
+                        self._subscribed_market = None
                         break
                 await asyncio.sleep(1)
             except Exception as e:
@@ -160,8 +157,6 @@ class WebsocketClient:
 
     async def connect(self):
         ssl_context = ssl.create_default_context()
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = ssl.CERT_NONE
 
         try:
             await self.api.close("TRY CLOSE CONNECTION")
@@ -178,19 +173,18 @@ class WebsocketClient:
         if not self.is_demo and len(available_servers) > 1:
             available_servers = await self._sort_servers_by_latency(available_servers, ssl_context)
 
-        while (
-            not global_value.websocket_is_connected
-            and not global_value.check_websocket_if_error   # stop immediately on auth failure
-            and self.reconnect_attempts < self.max_reconnect_attempts
-        ):
+        while not global_value.websocket_is_connected and not global_value.check_websocket_if_error and not self._shutdown_requested:
+            global_value.connection_phase = (
+                "Подключение WebSocket" if self.reconnect_attempts == 0 else "Переподключение"
+            )
             for url in available_servers:
                 if global_value.websocket_is_connected:
                     break
-                if global_value.check_websocket_if_error:   # auth rejected — no point trying more
+                if global_value.check_websocket_if_error or self._shutdown_requested:
                     break
                 try:
                     self.delay = min(self.base_delay * (2 ** self.reconnect_attempts), 10)
-                    logger.info(f"Connection attempt {self.reconnect_attempts + 1} to: {url} ({'REAL' if not self.is_demo else 'DEMO'})")
+                    logger.info("WebSocket connection attempt (%s mode)", "REAL" if not self.is_demo else "DEMO")
 
                     ws_kwargs = {
                         _HEADERS_KWARG: self._get_headers(),
@@ -228,24 +222,28 @@ class WebsocketClient:
                                 if exc:
                                     raise exc
                         except Exception as e:
-                            logger.error(f"WebSocket tasks error: {e}")
+                            logger.warning("WebSocket connection ended (%s)", type(e).__name__)
+                            global_value.websocket_is_connected = False
+                            self._subscribed_market = None
+                            if not global_value.check_websocket_if_error:
+                                self.reconnect_attempts += 1
+                                global_value.connection_phase = "Переподключение"
                             continue
+                        if not global_value.websocket_is_connected and not global_value.check_websocket_if_error:
+                            self._subscribed_market = None
+                            self.reconnect_attempts += 1
+                            global_value.connection_phase = "Переподключение"
 
                 except Exception as e:
-                    logger.warning(f"Connection error: {e}")
+                    logger.warning("WebSocket connection failed (%s)", type(e).__name__)
                     self.reconnect_attempts += 1
+                    global_value.connection_phase = "Переподключение"
                     await asyncio.sleep(self.delay)
                     continue
 
-            if (
-                not global_value.websocket_is_connected
-                and not global_value.check_websocket_if_error
-            ):
-                logger.warning(f"Could not connect to any server, retrying in {self.delay}s...")
+            if not global_value.websocket_is_connected and not global_value.check_websocket_if_error and not self._shutdown_requested:
+                logger.warning("No WebSocket server accepted the connection; retrying")
                 await asyncio.sleep(self.delay)
-
-        if self.reconnect_attempts >= self.max_reconnect_attempts:
-            raise ConnectionError("Max reconnection attempts reached")
 
     def _filter_servers(self) -> List[str]:
         """Return the ordered candidate server list for the current SSID type.
@@ -363,8 +361,8 @@ class WebsocketClient:
                 else:
                     logger.debug("Sent Socket.IO message")
             except Exception as e:
-                logger.error(f"Send error: {e}")
-                raise ConnectionError(f"Send error: {e}")
+                logger.error("Socket.IO send failed (%s)", type(e).__name__)
+                raise ConnectionError("Socket.IO send failed") from None
 
     async def send_subfor(self, asset: str) -> None:
         """Sends the subfor subscription message for a given asset."""
@@ -384,13 +382,16 @@ class WebsocketClient:
         await self._handle_text_message(message)
 
     async def on_error(self, error):
-        logger.error(error)
-        global_value.websocket_error_reason = str(error)
+        logger.error("WebSocket transport error (%s)", type(error).__name__)
+        global_value.websocket_error_reason = "WebSocket transport error"
         global_value.check_websocket_if_error = True
+        global_value.connection_phase = "Ошибка подключения"
 
     async def on_close(self, error):
-        logger.debug(f"WebSocket closed: {error}")
+        logger.debug("WebSocket closed")
         global_value.websocket_is_connected = False
+        self._subscribed_market = None
+        global_value.connection_phase = "Ошибка подключения"
 
     # ------------------------------------------------------------------
     # Text message routing (Engine.IO / Socket.IO handshake + events)
@@ -407,6 +408,7 @@ class WebsocketClient:
             await ws.send("3")
         elif message.startswith('40{"sid":'):
             logger.debug("Handshake: namespace connected, sending auth")
+            global_value.connection_phase = "Авторизация"
             auth_msg = self._build_auth_message()
             logger.info("Sending auth event (session redacted)")
             await ws.send(auth_msg)
@@ -414,6 +416,7 @@ class WebsocketClient:
             logger.error("Handshake: namespace disconnect (41) — credentials rejected")
             global_value.websocket_is_connected = False
             global_value.check_websocket_if_error = True
+            global_value.connection_phase = "Ошибка подключения"
             global_value.websocket_error_reason = "Unauthorized: credentials rejected by server (namespace disconnect 41)"
             await ws.close()
         elif message.startswith("42"):
@@ -425,6 +428,8 @@ class WebsocketClient:
                     if event_type == "successauth":
                         if isinstance(event_data, dict):
                             global_value.account_id = event_data.get("id") or event_data.get("accountId") or event_data.get("uid")
+                        self.reconnect_attempts = 0
+                        global_value.connection_phase = "Получение данных"
                         await self._mark_connected_and_post_auth()
                     elif event_type == "updateAssets":
                         await self._handle_assets_update(event_data)
@@ -478,12 +483,14 @@ class WebsocketClient:
         try:
             decoded = binary_data.decode("utf-8")
             data = json.loads(decoded)
-            logger.debug(f"Binary decoded ({msg_type}): {str(data)[:200]}")
+            logger.debug("Binary decoded (%s)", msg_type)
 
             if msg_type == "successauth":
                 logger.info("Authentication successful")
                 if isinstance(data, dict):
                     global_value.account_id = data.get("id") or data.get("accountId")
+                self.reconnect_attempts = 0
+                global_value.connection_phase = "Получение данных"
                 await self._mark_connected_and_post_auth()
                 return data
 
@@ -629,6 +636,7 @@ class WebsocketClient:
         global_value.ssl_Mutual_exclusion = False
         global_value.websocket_is_connected = False
         global_value.check_websocket_if_error = True
+        global_value.connection_phase = "Ошибка подключения"
         global_value.websocket_error_reason = "Unauthorized: please use a valid SSID"
         if self.websocket is not None:
             await self.websocket.close()
@@ -646,8 +654,22 @@ class WebsocketClient:
         self._post_auth_done = True
         try:
             await self._send_post_auth_messages()
+            await self._restore_market_subscription()
         except Exception as e:
-            logger.error(f"Post-auth messages error: {e}")
+            logger.error("Post-auth setup failed (%s)", type(e).__name__)
+
+    async def _restore_market_subscription(self) -> None:
+        asset = self.api.current_asset
+        period = self.api.current_period
+        ws = self.websocket
+        if not asset or not period or ws is None:
+            return
+        market = (asset, period)
+        if self._subscribed_market == market:
+            return
+        await ws.send(f'42{json.dumps(["changeSymbol", {"asset": asset, "period": period}], separators=(",", ":"))}')
+        await ws.send(f"42{json.dumps(['subfor', asset], separators=(',', ':'))}")
+        self._subscribed_market = market
 
     async def _send_post_auth_messages(self) -> None:
         ws = self.websocket

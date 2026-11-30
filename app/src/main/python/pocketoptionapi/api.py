@@ -37,7 +37,7 @@ class PocketOptionAPI(object):
         self.websocket_client = None
         self.websocket_thread = None
         self.session = requests.Session()
-        self.session.verify = False
+        self.session.verify = True
         self.session.trust_env = False
         self.proxies = proxies
         self.buy_successful = None
@@ -74,6 +74,7 @@ class PocketOptionAPI(object):
         # Current subscribed asset
         self.current_asset: Optional[str] = None
         self.current_period: Optional[int] = None
+        self.websocket_client._subscribed_market = None
 
     @property
     def websocket(self):
@@ -87,11 +88,13 @@ class PocketOptionAPI(object):
         global_value.ssl_Mutual_exclusion_write = True
 
         loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(self.websocket.send_message(data))
-
-        logger.debug(f"send_websocket_request: name={name}, msg={str(msg)[:200]}")
-        global_value.ssl_Mutual_exclusion_write = False
+        try:
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(self.websocket.send_message(data))
+            logger.debug("send_websocket_request: name=%s", name)
+        finally:
+            global_value.ssl_Mutual_exclusion_write = False
+            loop.close()
 
     def send_subfor(self, asset: str):
         """Sends subfor subscription from a sync context (threaded)."""
@@ -188,7 +191,10 @@ class PocketOptionAPI(object):
         """Stores a real-time tick in the per-asset ring buffer."""
         if asset not in self._stream_buffers:
             self._stream_buffers[asset] = deque(maxlen=STREAM_BUFFER_SIZE)
-        self._stream_buffers[asset].append((timestamp, price))
+        ticks = self._stream_buffers[asset]
+        tick = (timestamp, price)
+        if not ticks or ticks[-1] != tick:
+            ticks.append(tick)
 
     def _on_history_new_fast(self, data: dict) -> None:
         """Stores updateHistoryNewFast data for the asset."""

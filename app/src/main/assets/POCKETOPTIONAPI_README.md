@@ -16,7 +16,7 @@ Unofficial Python client for the PocketOption WebSocket API. **Version 2.0** exp
 
 ### Account mode and endpoints (automatic)
 
-- **Demo vs real from SSID** — On init, `WebsocketClient._parse_ssid()` reads **`isDemo`** and **`uid`** from the wire string and rebuilds auth with `json.dumps` (PHP-style session strings stay valid). If parsing fails, it **defaults to demo** and logs a warning.
+- **Demo vs real from SSID** — On init, `WebsocketClient._parse_ssid()` reads **`isDemo`** and **`uid`** from the wire string and rebuilds auth with `json.dumps` (PHP-style session strings stay valid). Invalid packets are rejected rather than sent with empty credentials.
 - **Server selection** — **Demo:** EU demo endpoints only, fixed order (`constants.REGION.DEMO_SERVERS`). **Real:** all real endpoints (`REAL_SERVERS`); if there is more than one URL, the client **probes TCP latency in parallel** and tries **fastest-first** (unreachable hosts are still tried last). No manual region configuration is required for real accounts.
 
 ### Time and candles
@@ -106,9 +106,9 @@ See `test.py` for a minimal end-to-end script (balance, assets, payout, sentimen
 
 Pass the full wire string you would send after `42`, e.g.:
 
-`42["auth",{"session":"...","isDemo":1,"uid":123456,"platform":2,...}]`
+`42["auth",{"sessionToken":"...","uid":123456,"isDemo":1,"platform":2,...}]`
 
-The client extracts `session`, `isDemo`, and `uid`, then builds a fresh auth message with the fields the server expects. Real-mode sessions may be long PHP-serialized strings; do not truncate or manually escape quotes—`json.dumps` handles them.
+The client accepts `sessionToken` or `session`, together with `uid` and optional account fields, then builds a fresh auth message with the fields the server expects. The app bridge also accepts a copied JSON auth object or a recognizable `0: "auth"` / `1: { ... }` DevTools tree. Real-mode sessions may be long serialized strings; do not truncate or manually escape quotes—`json.dumps` handles them.
 
 ## Connection and time sync
 
@@ -162,6 +162,8 @@ After successful auth, the server may send an account id; the client stores it i
 |--------|-------------|
 | `subscribe(asset, period=60)` | `changeSymbol` + `subfor` for `updateStream` / `updateHistoryNewFast`. |
 | `get_realtime_ticks(asset=None, limit=100)` | Recent `(timestamp, price)` from the in-memory ring buffer. |
+
+The Trade Matrix AI bridge subscribes to the selected symbol only, polls its live tick buffer about once per second, and periodically refreshes candle history at a fixed 60-second period. The most recent ticks are merged into the shared market snapshot and current candle. After reauthorization, the selected subscription is restored; this is not a platform-wide feed. These behaviors depend on the unofficial Pocket Option protocol and require live-session validation.
 
 ### Historical OHLC
 
@@ -243,7 +245,7 @@ Forex, crypto, indices, commodities, and stock symbols depend on PocketOption’
 
 - Do not commit or share live SSIDs or session strings.
 - Prefer environment variables or secret stores for credentials in real apps.
-- This library disables TLS verification on the bundled `requests` session in `PocketOptionAPI` (`session.verify = False`) for compatibility with some environments—harden this for production if you rely on HTTP helpers.
+- TLS certificate verification is enabled for both the WebSocket and bundled `requests` session.
 
 ## Disclaimer
 

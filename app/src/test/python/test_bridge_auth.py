@@ -1,21 +1,40 @@
 import importlib.util
+import asyncio
 import json
 import pathlib
 import sys
+import types
 import unittest
+from unittest.mock import patch
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
 PYTHON_ROOT = ROOT / "app" / "src" / "main" / "python"
 sys.path.insert(0, str(PYTHON_ROOT))
-BRIDGE_PATH = ROOT / "app" / "src" / "main" / "python" / "bridge.py"
+BRIDGE_PATH = PYTHON_ROOT / "bridge.py"
 
 
 def load_bridge():
+    stable_api = types.ModuleType("pocketoptionapi.stable_api")
+    stable_api.PocketOption = object
+    sys.modules["pocketoptionapi.stable_api"] = stable_api
     spec = importlib.util.spec_from_file_location("trade_matrix_bridge", BRIDGE_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_websocket_client():
+    websockets = types.ModuleType("websockets")
+    websockets.__version__ = "12.0"
+    websockets.connect = None
+    sys.modules["websockets"] = websockets
+    time_sync = types.ModuleType("pocketoptionapi.ws.objects.time_sync")
+    time_sync.TimeSynchronizer = object
+    sys.modules["pocketoptionapi.ws.objects.time_sync"] = time_sync
+    from pocketoptionapi.ws.client import WebsocketClient
+
+    return WebsocketClient
 
 
 class BridgeAuthParserTest(unittest.TestCase):
@@ -23,31 +42,339 @@ class BridgeAuthParserTest(unittest.TestCase):
     def setUpClass(cls):
         cls.bridge = load_bridge()
 
-    def test_full_socket_io_packet_is_preserved(self):
+    def assert_parsed(self, raw):
+        payload, error = self.bridge._extract_auth_object(raw)
+        self.assertIsNone(error)
+        self.assertIsInstance(payload, dict)
+        return payload
+
+    def test_full_socket_io_packet_with_additional_fields(self):
         payload = {
             "currentUrl": "cabinet/demo-quick-high-low",
             "isChart": 1,
             "lang": "ru",
-            "sessionToken": "masked-session-token",
             "uid": "123456",
+            "sessionToken": "masked-session-token",
             "extraField": {"enabled": True},
         }
         raw = "42" + json.dumps(["auth", payload], ensure_ascii=False)
-        parsed, error = self.bridge._extract_auth_object(raw)
+        self.assertEqual(self.assert_parsed(raw), payload)
 
-        self.assertIsNone(error)
-        self.assertEqual(parsed, payload)
+    def test_multiline_json_and_field_order_are_supported(self):
+        raw = """42[
+          "auth",
+          {
+            "uid": 123456,
+            "custom": {"enabled": true, "label": "say \\"hello\\""},
+            "lang": "ru",
+            "sessionToken": "masked-session-token"
+          }
+        ]"""
+        parsed = self.assert_parsed(raw)
+        self.assertEqual(parsed["uid"], 123456)
+        self.assertEqual(parsed["custom"]["label"], 'say "hello"')
 
-    def test_malformed_packet_is_rejected(self):
-        parsed, error = self.bridge._extract_auth_object('42["auth",{"uid":123}]')
-        self.assertIsNotNone(parsed)
-        self.assertIsNone(error)
+    def test_direct_json_object_from_devtools_is_supported(self):
+        raw = """{
+          "uid": 123456,
+          "sessionToken": "masked-session-token",
+          "lang": "ru"
+        }"""
+        self.assertEqual(
+            self.assert_parsed(raw),
+            {"uid": 123456, "sessionToken": "masked-session-token", "lang": "ru"},
+        )
 
-    def test_direct_serialized_payload_is_supported(self):
-        payload = {"session": "masked-session", "uid": 123, "lang": "ru"}
-        parsed, error = self.bridge._extract_auth_object(json.dumps(payload))
-        self.assertIsNone(error)
-        self.assertEqual(parsed, payload)
+    def test_devtools_object_literal_is_supported_when_complete(self):
+        parsed = self.assert_parsed(
+            "{sessionToken: 'masked-session-token', uid: 123456, lang: 'ru'}"
+        )
+        self.assertEqual(parsed["sessionToken"], "masked-session-token")
+        self.assertEqual(parsed["uid"], 123456)
+        self.assertEqual(parsed["lang"], "ru")
+
+    def test_formatted_devtools_auth_tree_is_supported(self):
+        raw = """0: "auth"
+1:
+  sessionToken: "masked-session-token"
+  uid: 123456
+  lang: 'ru'
+  custom: { enabled: true, label: "say \\"hello\\"" }
+"""
+        parsed = self.assert_parsed(raw)
+        self.assertEqual(parsed["sessionToken"], "masked-session-token")
+        self.assertEqual(parsed["uid"], 123456)
+        self.assertEqual(parsed["lang"], "ru")
+        self.assertEqual(parsed["custom"], {"enabled": True, "label": 'say "hello"'})
+
+    def test_invalid_json_is_rejected(self):
+        payload, error = self.bridge._extract_auth_object(
+            '42["auth",{"sessionToken":"masked-session-token","uid":123}'
+        )
+        self.assertIsNone(payload)
+        self.assertIn("auth", error)
+
+    def test_missing_session_token_is_rejected(self):
+        payload, error = self.bridge._extract_auth_object('42["auth",{"uid":123}]')
+        self.assertIsNone(payload)
+        self.assertIn("sessionToken", error)
+
+    def test_missing_uid_is_rejected(self):
+        payload, error = self.bridge._extract_auth_object(
+            '42["auth",{"sessionToken":"masked-session-token"}]'
+        )
+        self.assertIsNone(payload)
+        self.assertIn("uid", error)
+
+    def test_incomplete_packet_and_ellipsis_are_rejected(self):
+        for raw in (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123',
+            '42["auth",{"sessionToken":"...","uid":123}]',
+            '42["auth",{"sessionToken":"masked-session-token","uid":...}]',
+        ):
+            with self.subTest(raw=raw):
+                payload, error = self.bridge._extract_auth_object(raw)
+                self.assertIsNone(payload)
+                self.assertIsNotNone(error)
+
+    def test_server_success_confirms_authorization_and_assets(self):
+        class AcceptedPocketOption:
+            def __init__(self, _packet):
+                pass
+
+            def connect(self):
+                return True, None
+
+            def check_connect(self):
+                return True
+
+            def is_time_synced(self):
+                return True
+
+            def get_assets(self):
+                return {"EURUSD": {"is_available": True}}
+
+            def get_server_timestamp(self):
+                return 1_700_000_000
+
+            def disconnect_websocket(self):
+                return True
+
+        packet = '42["auth",{"sessionToken":"masked-session-token","uid":123}]'
+        with patch.object(self.bridge, "PocketOption", AcceptedPocketOption):
+            self.bridge._api = None
+            result = json.loads(self.bridge.connect(packet))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["authorization"], "CONFIRMED")
+        self.assertTrue(result["assets"])
+        self.assertNotIn("masked-session-token", json.dumps(result))
+
+    def test_server_rejection_is_reported_without_echoing_credentials(self):
+        class RejectedPocketOption:
+            def __init__(self, _packet):
+                pass
+
+            def connect(self):
+                return False, "Unauthorized: credentials rejected"
+
+            def disconnect_websocket(self):
+                return True
+
+        packet = '42["auth",{"sessionToken":"masked-session-token","uid":123}]'
+        with patch.object(self.bridge, "PocketOption", RejectedPocketOption):
+            self.bridge._api = None
+            result = json.loads(self.bridge.connect(packet))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "AUTH_REJECTED")
+        self.assertNotIn("masked-session-token", json.dumps(result))
+
+    def test_account_mode_is_unknown_when_packet_does_not_confirm_it(self):
+        class AcceptedPocketOption:
+            def __init__(self, _packet):
+                pass
+
+            def connect(self):
+                return True, None
+
+            def check_connect(self):
+                return True
+
+            def is_time_synced(self):
+                return True
+
+            def get_assets(self):
+                return {"EURUSD": {"is_available": True}}
+
+            def get_server_timestamp(self):
+                return 1_700_000_000
+
+            def disconnect_websocket(self):
+                return True
+
+        packet = '42["auth",{"sessionToken":"masked-session-token","uid":123}]'
+        with patch.object(self.bridge, "PocketOption", AcceptedPocketOption):
+            self.bridge._api = None
+            result = json.loads(self.bridge.connect(packet))
+
+        self.assertEqual(result["account_type"], "UNKNOWN")
+
+    def test_quote_returns_latest_real_tick_and_catalog_identifier(self):
+        class ConnectedAPI:
+            def check_connect(self):
+                return True
+
+            def is_time_synced(self):
+                return True
+
+            def get_realtime_ticks(self, asset, limit):
+                self.request = (asset, limit)
+                return [(1_700_000_000, 1.1), (1_700_000_001, 1.2)]
+
+            def get_assets(self):
+                return {"EURUSD_otc": {"id": 42, "is_available": True}}
+
+            def get_server_timestamp(self):
+                return 1_700_000_001
+
+        api = ConnectedAPI()
+        with patch.object(self.bridge, "_api", api):
+            quote = json.loads(self.bridge.quote("EURUSD_otc"))
+
+        self.assertTrue(quote["ok"])
+        self.assertEqual(api.request, ("EURUSD_otc", 1))
+        self.assertEqual(quote["symbol"], "EURUSD_otc")
+        self.assertEqual(quote["asset_id"], "42")
+        self.assertTrue(quote["is_otc"])
+        self.assertEqual(quote["timestamp"], 1_700_000_001)
+        self.assertEqual(quote["price"], 1.2)
+
+    def test_quote_does_not_create_a_price_when_no_stream_tick_exists(self):
+        class ConnectedAPI:
+            def check_connect(self):
+                return True
+
+            def is_time_synced(self):
+                return True
+
+            def get_realtime_ticks(self, _asset, limit):
+                return []
+
+        with patch.object(self.bridge, "_api", ConnectedAPI()):
+            quote = json.loads(self.bridge.quote("EURUSD"))
+
+        self.assertFalse(quote["ok"])
+        self.assertTrue(quote["connected"])
+        self.assertNotIn("price", quote)
+
+    def test_subscriptions_use_selected_symbol_and_candle_period(self):
+        class ConnectedAPI:
+            def __init__(self):
+                self.subscriptions = []
+
+            def check_connect(self):
+                return True
+
+            def get_assets(self):
+                return {
+                    "EURUSD": {"id": 10, "is_available": True},
+                    "EURUSD_otc": {"id": 11, "is_available": True},
+                }
+
+            def subscribe(self, symbol, period):
+                self.subscriptions.append((symbol, period))
+                return True
+
+        api = ConnectedAPI()
+        with patch.object(self.bridge, "_api", api):
+            ordinary = json.loads(self.bridge.subscribe("EURUSD", 60))
+            otc = json.loads(self.bridge.subscribe("EURUSD_otc", 60))
+
+        self.assertTrue(ordinary["ok"])
+        self.assertTrue(otc["ok"])
+        self.assertEqual(ordinary["asset_id"], "10")
+        self.assertEqual(otc["asset_id"], "11")
+        self.assertEqual(api.subscriptions, [("EURUSD", 60), ("EURUSD_otc", 60)])
+
+    def test_market_returns_historical_candles_and_live_updates(self):
+        class ConnectedAPI:
+            def __init__(self):
+                self.history_request = None
+
+            def check_connect(self):
+                return True
+
+            def is_time_synced(self):
+                return True
+
+            def get_historical_candles(self, symbol, period, offset, count_request):
+                self.history_request = (symbol, period, offset, count_request)
+                return [{"time": 1_700_000_000, "open": 1.1, "close": 1.2}]
+
+            def get_realtime_ticks(self, symbol, limit):
+                return [(1_700_000_001, 1.2)]
+
+            def get_assets(self):
+                return {"EURUSD": {"id": 10, "is_available": True}}
+
+            def get_server_timestamp(self):
+                return 1_700_000_001
+
+        api = ConnectedAPI()
+        with patch.object(self.bridge, "_api", api):
+            result = json.loads(self.bridge.market("EURUSD", 60, 120, 1))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(api.history_request, ("EURUSD", 60, 120, 1))
+        self.assertEqual(result["asset_id"], "10")
+        self.assertEqual(result["candles"][0]["close"], 1.2)
+        self.assertEqual(result["ticks"], [[1_700_000_001.0, 1.2]])
+
+    def test_reconnect_resubscribes_current_asset_once(self):
+        WebsocketClient = load_websocket_client()
+
+        class FakeSocket:
+            def __init__(self):
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+
+        client = WebsocketClient.__new__(WebsocketClient)
+        client.api = types.SimpleNamespace(current_asset="EURUSD_otc", current_period=60)
+        client.websocket = FakeSocket()
+        client._subscribed_market = None
+
+        async def restore_twice():
+            await client._restore_market_subscription()
+            await client._restore_market_subscription()
+
+        asyncio.run(restore_twice())
+
+        self.assertEqual(len(client.websocket.messages), 2)
+        self.assertIn('"changeSymbol"', client.websocket.messages[0])
+        self.assertIn("EURUSD_otc", client.websocket.messages[0])
+        self.assertIn('"subfor"', client.websocket.messages[1])
+        self.assertEqual(client._subscribed_market, ("EURUSD_otc", 60))
+
+    def test_stream_disconnect_clears_the_subscription_for_recovery(self):
+        WebsocketClient = load_websocket_client()
+
+        class ClosedSocket:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        client = WebsocketClient.__new__(WebsocketClient)
+        client._subscribed_market = ("EURUSD", 60)
+        client._shutdown_requested = False
+
+        asyncio.run(client.websocket_listener(ClosedSocket()))
+
+        self.assertIsNone(client._subscribed_market)
 
 
 if __name__ == "__main__":

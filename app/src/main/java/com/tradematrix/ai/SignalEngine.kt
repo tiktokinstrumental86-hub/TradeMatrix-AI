@@ -35,6 +35,17 @@ data class TradeSignal(
 enum class Direction { CALL, PUT }
 
 object SignalEngine {
+    fun requiredCandles(cfg: StrategyConfig): Int {
+        val expirationCandles = (cfg.expirationSeconds / 60).coerceIn(1, 10)
+        val requiredTrendCandles = max(11, 10 + expirationCandles)
+        return buildList {
+            add(2)
+            if (cfg.useLevels) add(cfg.levelLookback.coerceAtLeast(20))
+            if (cfg.useRsi) add(cfg.rsiPeriod + 1)
+            if (cfg.useTrend || cfg.useVolatility) add(requiredTrendCandles)
+        }.max()
+    }
+
     fun parseCandles(text: String): Result<List<Candle>> {
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.isEmpty()) return Result.failure(IllegalArgumentException("Enter at least two OHLC rows"))
@@ -104,14 +115,9 @@ object SignalEngine {
     }
 
     fun detectSignal(assetCode: String, candles: List<Candle>, cfg: StrategyConfig): TradeSignal? {
+        val minRequired = requiredCandles(cfg)
         val expirationCandles = (cfg.expirationSeconds / 60).coerceIn(1, 10)
         val requiredTrendCandles = max(11, 10 + expirationCandles)
-        val minRequired = buildList {
-            add(2)
-            if (cfg.useLevels) add(cfg.levelLookback.coerceAtLeast(20))
-            if (cfg.useRsi) add(cfg.rsiPeriod + 1)
-            if (cfg.useTrend || cfg.useVolatility) add(requiredTrendCandles)
-        }.max()
         if (candles.size < minRequired || candles.size < 2) return null
         val last = candles.last(); val prev = candles[candles.lastIndex - 1]
         val bull = mutableListOf<String>(); val bear = mutableListOf<String>()

@@ -11,34 +11,70 @@ data class SourceAnalysisResult(
     val reason: String,
 )
 
-enum class ComparisonOutcome {
-    BOTH_CALL,
-    BOTH_PUT,
-    SIGNALS_MATCH,
-    CONTRADICTION,
-    INSUFFICIENT_DATA,
-    ONE_SOURCE_NOT_CONNECTED,
-    ONE_SOURCE_STALE,
-}
-
-object YahooAnalysisEngine {
-    fun analyze(snapshot: MarketSnapshot, expirationSeconds: Int, cfg: StrategyConfig): SourceAnalysisResult {
-        val age = (System.currentTimeMillis() - snapshot.timestampMillis).coerceAtLeast(0)
-        if (age > 5 * 60_000) return SourceAnalysisResult(
-            null, null, emptyList(), snapshot.currentPrice, snapshot.timestampMillis,
-            snapshot.candles.size, false, "YAHOO FINANCE передаёт устаревшие данные (${age / 60_000} мин)",
+object PocketAnalysisEngine {
+    fun analyze(
+        snapshot: MarketSnapshot?,
+        selectedSymbol: String,
+        connected: Boolean,
+        accountConfirmed: Boolean,
+        expirationSeconds: Int,
+        cfg: StrategyConfig,
+    ): SourceAnalysisResult {
+        val nowMillis = System.currentTimeMillis()
+        if (!connected || !accountConfirmed) return SourceAnalysisResult(
+            null, null, emptyList(), Double.NaN, 0,
+            snapshot?.candles?.size ?: 0, false, "Pocket Option не подключён",
         )
-        val effectiveCfg = cfg.copy(expirationSeconds = expirationSeconds)
-        val signal = SignalEngine.detectSignal(snapshot.displayName, snapshot.candles, effectiveCfg)
+        if (snapshot == null || snapshot.symbol != selectedSymbol || snapshot.expirationSeconds != expirationSeconds) {
+            return SourceAnalysisResult(
+                null, null, emptyList(), Double.NaN, 0,
+                snapshot?.candles?.size ?: 0, false, "Данные для выбранного инструмента ещё не получены",
+            )
+        }
+        val quoteAge = nowMillis - snapshot.timestampMillis
+        if (snapshot.timestampMillis <= 0 || quoteAge !in 0..MarketDataRepository.MAX_QUOTE_AGE_MILLIS) {
+            return SourceAnalysisResult(
+                null, null, emptyList(), snapshot.currentPrice ?: Double.NaN, snapshot.timestampMillis,
+                snapshot.candles.size, false, "Котировка Pocket Option отсутствует или устарела",
+            )
+        }
+        if (snapshot.currentPrice == null || !snapshot.currentPrice.isFinite() || snapshot.currentPrice <= 0) {
+            return SourceAnalysisResult(
+                null, null, emptyList(), Double.NaN, snapshot.timestampMillis,
+                snapshot.candles.size, false, "Pocket Option котировки отсутствуют",
+            )
+        }
+        val minimumCandles = SignalEngine.requiredCandles(cfg.copy(expirationSeconds = expirationSeconds))
+        if (snapshot.candles.size < minimumCandles) {
+            return SourceAnalysisResult(
+                null, null, emptyList(), snapshot.currentPrice, snapshot.timestampMillis,
+                snapshot.candles.size, false, "Недостаточно актуальных свечей для выбранных факторов",
+            )
+        }
+        val latestCandleMillis = snapshot.candles.lastOrNull()?.startBucket?.let {
+            if (it < 1_000_000_000_000L) it * 1000 else it
+        } ?: 0
+        val candleAge = nowMillis - latestCandleMillis
+        if (latestCandleMillis <= 0 || candleAge !in 0..(2 * MarketDataRepository.CANDLE_PERIOD_SECONDS * 1000L)) {
+            return SourceAnalysisResult(
+                null, null, emptyList(), snapshot.currentPrice, snapshot.timestampMillis,
+                snapshot.candles.size, false, "Свечи Pocket Option устарели",
+            )
+        }
+
+        val signal = SignalEngine.detectSignal(
+            snapshot.assetId ?: snapshot.symbol,
+            snapshot.candles,
+            cfg.copy(expirationSeconds = expirationSeconds),
+        )
         return SourceAnalysisResult(
             signal?.direction, signal?.confidencePercent, signal?.reasons ?: emptyList(),
             snapshot.currentPrice, snapshot.timestampMillis, snapshot.candles.size, true,
-            if (signal == null) "Условия индикаторов не сформировали направление" else "Сигнал рассчитан по Yahoo OHLC",
+            if (signal == null) "Условия индикаторов не сформировали направление" else "Сигнал рассчитан по Pocket OHLC",
         )
     }
-}
 
-object PocketAnalysisEngine {
+    @Deprecated("Use analyze with a unified Pocket Option MarketSnapshot")
     fun analyze(
         symbol: String,
         connected: Boolean,
@@ -49,55 +85,18 @@ object PocketAnalysisEngine {
         expirationSeconds: Int,
         cfg: StrategyConfig,
     ): SourceAnalysisResult {
-        val nowMillis = System.currentTimeMillis()
-        val timestampMillis = timestampSeconds * 1000
-        val age = (nowMillis - timestampMillis).coerceAtLeast(0)
-        if (!connected || !accountConfirmed) return SourceAnalysisResult(
-            null, null, emptyList(), price ?: Double.NaN, timestampMillis,
-            candles.size, false, "Pocket Option не подключён",
+        val snapshot = if (price == null || timestampSeconds <= 0) null else MarketSnapshot(
+            symbol = symbol,
+            displayName = symbol,
+            assetId = null,
+            isOtc = symbol.endsWith("_otc", ignoreCase = true),
+            expirationSeconds = expirationSeconds,
+            currentPrice = price,
+            candles = candles,
+            ticks = listOf(MarketTick(timestampSeconds, price)),
+            timestampMillis = timestampSeconds * 1000,
+            technicalIndicators = MarketSnapshot.indicators(candles),
         )
-        if (timestampSeconds <= 0 || age > 5 * 60_000) return SourceAnalysisResult(
-            null, null, emptyList(), price ?: Double.NaN, timestampMillis,
-            candles.size, false, "Pocket Option передаёт устаревшие или отсутствующие данные",
-        )
-        if (price == null) return SourceAnalysisResult(
-            null, null, emptyList(), Double.NaN, timestampMillis,
-            candles.size, false, "Pocket Option котировки отсутствуют",
-        )
-        val signal = SignalEngine.detectSignal(
-            symbol,
-            candles,
-            cfg.copy(expirationSeconds = expirationSeconds),
-        )
-        return SourceAnalysisResult(
-            signal?.direction, signal?.confidencePercent, signal?.reasons ?: emptyList(),
-            price, timestampMillis, candles.size, true,
-            if (signal == null) "Условия индикаторов не сформировали направление" else "Сигнал рассчитан по Pocket OHLC",
-        )
-    }
-}
-
-object SourceComparisonEngine {
-    fun compare(yahoo: SourceAnalysisResult, pocket: SourceAnalysisResult): ComparisonOutcome {
-        if (!pocket.available && pocket.reason.contains("не подключён", ignoreCase = true)) {
-            return ComparisonOutcome.ONE_SOURCE_NOT_CONNECTED
-        }
-        if (!yahoo.available || !pocket.available) {
-            if (!yahoo.available && yahoo.reason.contains("устар", ignoreCase = true)) {
-                return ComparisonOutcome.ONE_SOURCE_STALE
-            }
-            if (!pocket.available && pocket.reason.contains("устар", ignoreCase = true)) {
-                return ComparisonOutcome.ONE_SOURCE_STALE
-            }
-            return ComparisonOutcome.INSUFFICIENT_DATA
-        }
-        val y = yahoo.direction
-        val p = pocket.direction
-        if (y == null || p == null) return ComparisonOutcome.INSUFFICIENT_DATA
-        if (y == p) {
-            return if (y == Direction.CALL) ComparisonOutcome.BOTH_CALL
-            else ComparisonOutcome.BOTH_PUT
-        }
-        return ComparisonOutcome.CONTRADICTION
+        return analyze(snapshot, symbol, connected, accountConfirmed, expirationSeconds, cfg)
     }
 }

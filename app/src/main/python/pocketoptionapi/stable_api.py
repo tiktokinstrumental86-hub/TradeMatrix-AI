@@ -113,6 +113,7 @@ class PocketOption:
             True if a close was scheduled on a running loop, False otherwise.
         """
         loop = getattr(self, "_io_loop", None)
+        self.api.websocket_client._shutdown_requested = True
         if loop is None or not loop.is_running():
             return False
 
@@ -144,12 +145,12 @@ class PocketOption:
             global_value.ssl_Mutual_exclusion_write = False
 
             loop.run_until_complete(self.api.websocket.connect())
-            loop.run_forever()
         except Exception as e:
-            logger.error(f"WebSocket thread error: {e}")
+            logger.error("WebSocket thread stopped (%s)", type(e).__name__)
             global_value.check_websocket_if_error = True
-            global_value.websocket_error_reason = str(e)
+            global_value.websocket_error_reason = "WebSocket connection stopped"
         finally:
+            global_value.websocket_is_connected = False
             loop.close()
 
     @staticmethod
@@ -248,17 +249,26 @@ class PocketOption:
             ``True`` if the calls succeeded, ``False`` if not connected or on error.
         """
         if not self.check_connect():
-            logger.error("Not connected")
+            logger.warning("Subscription requested while disconnected")
             return False
+        market = (str(asset), int(period))
+        if (
+            self.api.current_asset == market[0]
+            and self.api.current_period == market[1]
+            and self.api.websocket_client._subscribed_market == market
+        ):
+            return True
         try:
-            self.api.change_symbol(asset, period)
-            self.api.send_subfor(asset)
-            self.api.current_asset = asset
-            self.api.current_period = period
-            logger.info(f"Subscribed to {asset} period={period}")
+            self.api.change_symbol(market[0], market[1])
+            self.api.send_subfor(market[0])
+            self.api.current_asset = market[0]
+            self.api.current_period = market[1]
+            self.api.websocket_client._subscribed_market = market
+            logger.info("Subscribed to %s period=%s", market[0], market[1])
             return True
         except Exception as e:
-            logger.error(f"Subscribe error: {e}")
+            self.api.websocket_client._subscribed_market = None
+            logger.error("Subscribe error (%s)", type(e).__name__)
             return False
 
     def get_realtime_ticks(self, asset: Optional[str] = None, limit: int = 100) -> List[tuple]:

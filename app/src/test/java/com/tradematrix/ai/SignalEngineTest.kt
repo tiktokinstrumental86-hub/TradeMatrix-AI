@@ -91,57 +91,149 @@ class SignalEngineTest {
         assertNotNull(SignalEngine.detectSignal("EURUSD=X", candles, cfg10))
     }
 
-    @Test fun marketRepositoryRejectsIncompleteResponse() {
-        val instrument = MarketDataRepository.instruments.first()
-        val parsed = MarketDataRepository.parse(instrument, """{"chart":{"result":[]}}""")
-        assertTrue(parsed.isFailure)
-    }
-
-    @Test fun yahooAndPocketResultsRemainIndependent() {
-        val candles = (0..49).map { i ->
-            val close = 100.0 - i
-            Candle(i.toLong(), close, close + 0.2, close - 0.2, close)
-        }
-        val yahoo = SourceAnalysisResult(
-            Direction.CALL, 70, listOf("Yahoo RSI"), 1.1000,
-            System.currentTimeMillis(), candles.size, true, "Yahoo source",
-        )
-        val pocket = SourceAnalysisResult(
-            Direction.PUT, 68, listOf("Pocket trend"), 1.1010,
-            System.currentTimeMillis(), candles.size, true, "Pocket source",
-        )
-        assertEquals(ComparisonOutcome.CONTRADICTION, SourceComparisonEngine.compare(yahoo, pocket))
-    }
-
-    @Test fun comparisonRequiresAvailableSources() {
-        val unavailable = SourceAnalysisResult(
-            null, null, emptyList(), Double.NaN, 0, 0, false,
-            "Pocket Option не подключён",
-        )
-        val yahoo = SourceAnalysisResult(
-            Direction.CALL, 70, emptyList(), 1.1000,
-            System.currentTimeMillis(), 30, true, "Yahoo source",
-        )
+    @Test fun manualInstrumentAndExpirationListsRemainAvailable() {
+        assertTrue(MarketDataRepository.instruments.any { it.displayName == "EUR/USD" })
+        assertTrue(MarketDataRepository.instruments.any { it.displayName == "EUR/USD OTC" })
         assertEquals(
-            ComparisonOutcome.ONE_SOURCE_NOT_CONNECTED,
-            SourceComparisonEngine.compare(yahoo, unavailable),
+            listOf(
+                5, 10, 15, 30,
+                60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720, 780, 840, 900,
+                1800, 3600, 7200,
+            ),
+            MarketDataRepository.expirations.map { it.first },
         )
     }
 
-    @Test fun staleYahooBlocksEngineSignal() {
+    @Test fun stalePocketBlocksEngineSignal() {
         val candles = (0..49).map { i ->
             Candle(i.toLong(), 100.0, 100.2, 99.8, 100.0 + i)
         }
+        val staleSeconds = (System.currentTimeMillis() - 10 * 60_000) / 1000
         val snapshot = MarketSnapshot(
-            "EURUSD=X", "EUR/USD", 149.0, candles,
-            System.currentTimeMillis() - 10 * 60_000,
+            symbol = "EUR/USD",
+            displayName = "EUR/USD",
+            assetId = null,
+            isOtc = false,
+            expirationSeconds = 60,
+            currentPrice = 149.0,
+            candles = candles,
+            ticks = listOf(MarketTick(staleSeconds, 149.0)),
+            timestampMillis = staleSeconds * 1000,
+            technicalIndicators = MarketSnapshot.indicators(candles),
         )
-        val result = YahooAnalysisEngine.analyze(
+        val result = PocketAnalysisEngine.analyze(
             snapshot,
+            "EUR/USD",
+            true,
+            true,
             60,
             StrategyConfig(useRsi = true, useLevels = false, usePriceAction = false),
         )
         assertFalse(result.available)
         assertNull(result.direction)
+    }
+
+    @Test fun marketSnapshotMergesFreshTicksIntoConsistentCandles() {
+        val nowSeconds = System.currentTimeMillis() / 1000
+        val bucket = nowSeconds / MarketDataRepository.CANDLE_PERIOD_SECONDS
+        val initial = MarketSnapshot(
+            symbol = "EURUSD_otc",
+            displayName = "EUR/USD OTC",
+            assetId = "active-42",
+            isOtc = true,
+            expirationSeconds = 30,
+            currentPrice = 1.1,
+            candles = listOf(Candle(bucket * 60, 1.0, 1.2, 0.9, 1.1)),
+            ticks = emptyList(),
+            timestampMillis = (nowSeconds - 1) * 1000,
+            technicalIndicators = emptyMap(),
+        )
+
+        val updated = initial.withTick(MarketTick(nowSeconds, 1.3), 60)
+
+        assertEquals(1.3, updated.currentPrice!!, 0.0)
+        assertEquals("active-42", updated.assetId)
+        assertTrue(updated.isOtc)
+        assertEquals(30, updated.expirationSeconds)
+        assertEquals(1.3, updated.candles.single().high, 0.0)
+        assertEquals(1.3, updated.candles.single().close, 0.0)
+        assertEquals(nowSeconds, updated.ticks.single().timestampSeconds)
+    }
+
+    @Test fun marketSnapshotStartsANewCandleAndIgnoresOutOfOrderQuotes() {
+        val timestamp = System.currentTimeMillis() / 1000
+        val previousBucket = timestamp / 60 - 1
+        val initial = MarketSnapshot(
+            symbol = "EURUSD",
+            displayName = "EUR/USD",
+            assetId = "10",
+            isOtc = false,
+            expirationSeconds = 60,
+            currentPrice = 1.1,
+            candles = listOf(Candle(previousBucket * 60, 1.0, 1.2, 0.9, 1.1)),
+            ticks = emptyList(),
+            timestampMillis = (timestamp - 60) * 1000,
+            technicalIndicators = emptyMap(),
+        )
+
+        val updated = initial.withTick(MarketTick(timestamp, 1.25), 60)
+        val unchanged = updated.withTick(MarketTick(timestamp - 1, 0.5), 60)
+
+        assertEquals(2, updated.candles.size)
+        assertEquals(updated, unchanged)
+        assertEquals(1.25, updated.candles.last().open, 0.0)
+    }
+
+    @Test fun unifiedAnalysisRejectsWrongInstrumentAndInsufficientHistory() {
+        val nowSeconds = System.currentTimeMillis() / 1000
+        val snapshot = MarketSnapshot(
+            symbol = "EURUSD_otc",
+            displayName = "EUR/USD OTC",
+            assetId = "active-42",
+            isOtc = true,
+            expirationSeconds = 60,
+            currentPrice = 1.2,
+            candles = listOf(Candle(nowSeconds - 60, 1.1, 1.2, 1.0, 1.2)),
+            ticks = listOf(MarketTick(nowSeconds, 1.2)),
+            timestampMillis = nowSeconds * 1000,
+            technicalIndicators = emptyMap(),
+        )
+        val cfg = StrategyConfig(useLevels = false, usePriceAction = false, useRsi = false)
+
+        val wrongInstrument = PocketAnalysisEngine.analyze(snapshot, "EURUSD", true, true, 60, cfg)
+        val notEnoughCandles = PocketAnalysisEngine.analyze(snapshot, "EURUSD_otc", true, true, 60, cfg)
+
+        assertFalse(wrongInstrument.available)
+        assertFalse(notEnoughCandles.available)
+        assertNull(wrongInstrument.direction)
+        assertNull(notEnoughCandles.direction)
+    }
+
+    @Test fun unifiedAnalysisRejectsStaleQuotesAndExpiryMismatch() {
+        val nowSeconds = System.currentTimeMillis() / 1000
+        val candles = (0..5).map { offset ->
+            val close = 1.1 + offset * 0.001
+            Candle(nowSeconds - (5 - offset) * 60, close, close + 0.001, close - 0.001, close)
+        }
+        val current = MarketSnapshot(
+            symbol = "EURUSD",
+            displayName = "EUR/USD",
+            assetId = "10",
+            isOtc = false,
+            expirationSeconds = 60,
+            currentPrice = 1.2,
+            candles = candles,
+            ticks = listOf(MarketTick(nowSeconds, 1.2)),
+            timestampMillis = nowSeconds * 1000,
+            technicalIndicators = MarketSnapshot.indicators(candles),
+        )
+        val cfg = StrategyConfig(useLevels = false, usePriceAction = false, useRsi = false)
+        val stale = current.copy(timestampMillis = System.currentTimeMillis() - 2 * 60_000)
+
+        val staleResult = PocketAnalysisEngine.analyze(stale, "EURUSD", true, true, 60, cfg)
+        val wrongExpiration = PocketAnalysisEngine.analyze(current, "EURUSD", true, true, 30, cfg)
+
+        assertFalse(staleResult.available)
+        assertFalse(wrongExpiration.available)
     }
 }
