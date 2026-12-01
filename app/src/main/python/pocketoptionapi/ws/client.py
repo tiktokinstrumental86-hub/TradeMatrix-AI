@@ -45,9 +45,14 @@ class WebsocketClient:
         self.base_delay = 1
         self._shutdown_requested = False
         self._subscribed_market = None
+        self._io_loop = None
 
         self._order_event = asyncio.Event()
         self.orders_data = {}
+
+    def _ensure_io_loop(self) -> None:
+        if self._io_loop is None or asyncio.get_running_loop() is not self._io_loop:
+            raise RuntimeError("WebSocket operation called outside its connection I/O loop")
 
     def _initialize_state(self) -> None:
         self.wait_second_message = False
@@ -119,6 +124,7 @@ class WebsocketClient:
     # ------------------------------------------------------------------
 
     async def websocket_listener(self, ws):
+        self._ensure_io_loop()
         try:
             async for message in ws:
                 await self.on_message(message)
@@ -127,11 +133,14 @@ class WebsocketClient:
             raise
         finally:
             global_value.websocket_is_connected = False
+            global_value.websocket_transport_open = False
+            global_value.authorization_confirmed = False
             self._subscribed_market = None
             if not self._shutdown_requested and not global_value.check_websocket_if_error:
                 global_value.connection_phase = "Переподключение"
 
     async def send_ping(self, ws):
+        self._ensure_io_loop()
         ping_interval = 20
         last_ping_time = time.time()
 
@@ -145,17 +154,24 @@ class WebsocketClient:
                         await ws.send('42["ps"]')
                         last_ping_time = current_time
                     except Exception as e:
-                        logger.error(f"Ping error: {e}")
+                        logger.error("Ping error (%s)", type(e).__name__)
                         global_value.websocket_is_connected = False
+                        global_value.authorization_confirmed = False
                         self._subscribed_market = None
                         break
                 await asyncio.sleep(1)
             except Exception as e:
-                logger.error(f"Ping loop error: {e}")
+                logger.error("Ping loop error (%s)", type(e).__name__)
                 global_value.websocket_is_connected = False
+                global_value.authorization_confirmed = False
                 break
 
     async def connect(self):
+        loop = asyncio.get_running_loop()
+        api_loop = getattr(self.api, "_io_loop", None)
+        if api_loop is not None and api_loop is not loop:
+            raise RuntimeError("WebSocket connection must use the API I/O loop")
+        self._io_loop = loop
         ssl_context = ssl.create_default_context()
 
         try:
@@ -199,6 +215,8 @@ class WebsocketClient:
                         url, ssl=ssl_context, **ws_kwargs,
                     ) as ws:
                         self.websocket = ws
+                        global_value.websocket_transport_open = True
+                        global_value.authorization_confirmed = False
                         self.url = url
                         self._post_auth_done = False
 
@@ -229,6 +247,10 @@ class WebsocketClient:
                                 self.reconnect_attempts += 1
                                 global_value.connection_phase = "Переподключение"
                             continue
+                        finally:
+                            global_value.websocket_transport_open = False
+                            global_value.authorization_confirmed = False
+                            global_value.websocket_is_connected = False
                         if not global_value.websocket_is_connected and not global_value.check_websocket_if_error:
                             self._subscribed_market = None
                             self.reconnect_attempts += 1
@@ -332,7 +354,7 @@ class WebsocketClient:
             self.api.time_sync.synchronize(server_ts)
             logger.info(f"Initial time sync from HTTP Date header: {date_str} -> {server_ts:.0f}")
         except Exception as e:
-            logger.warning(f"Could not sync time from HTTP Date header: {e}")
+            logger.warning("Could not sync time from HTTP Date header (%s)", type(e).__name__)
 
     def _get_headers(self) -> Dict[str, str]:
         return {
@@ -350,6 +372,7 @@ class WebsocketClient:
     # ------------------------------------------------------------------
 
     async def send_message(self, message: str) -> None:
+        self._ensure_io_loop()
         if not global_value.websocket_is_connected or self.websocket is None:
             raise ConnectionError("No active WebSocket connection")
         if message is not None:
@@ -371,6 +394,7 @@ class WebsocketClient:
         logger.debug(f"subfor sent for {asset}")
 
     async def on_message(self, message) -> None:
+        self._ensure_io_loop()
         if isinstance(message, bytes):
             try:
                 message = message.decode("utf-8")
@@ -383,6 +407,8 @@ class WebsocketClient:
 
     async def on_error(self, error):
         logger.error("WebSocket transport error (%s)", type(error).__name__)
+        global_value.websocket_is_connected = False
+        global_value.authorization_confirmed = False
         global_value.websocket_error_reason = "WebSocket transport error"
         global_value.check_websocket_if_error = True
         global_value.connection_phase = "Ошибка подключения"
@@ -390,6 +416,8 @@ class WebsocketClient:
     async def on_close(self, error):
         logger.debug("WebSocket closed")
         global_value.websocket_is_connected = False
+        global_value.websocket_transport_open = False
+        global_value.authorization_confirmed = False
         self._subscribed_market = None
         global_value.connection_phase = "Ошибка подключения"
 
@@ -398,6 +426,7 @@ class WebsocketClient:
     # ------------------------------------------------------------------
 
     async def _handle_text_message(self, message: str) -> None:
+        self._ensure_io_loop()
         ws = self.websocket
         if ws is None:
             return
@@ -415,6 +444,7 @@ class WebsocketClient:
         elif message == "41":
             logger.error("Handshake: namespace disconnect (41) — credentials rejected")
             global_value.websocket_is_connected = False
+            global_value.authorization_confirmed = False
             global_value.check_websocket_if_error = True
             global_value.connection_phase = "Ошибка подключения"
             global_value.websocket_error_reason = "Unauthorized: credentials rejected by server (namespace disconnect 41)"
@@ -428,6 +458,7 @@ class WebsocketClient:
                     if event_type == "successauth":
                         if isinstance(event_data, dict):
                             global_value.account_id = event_data.get("id") or event_data.get("accountId") or event_data.get("uid")
+                        global_value.authorization_confirmed = True
                         self.reconnect_attempts = 0
                         global_value.connection_phase = "Получение данных"
                         await self._mark_connected_and_post_auth()
@@ -456,6 +487,7 @@ class WebsocketClient:
 
     async def _handle_451_message(self, message: str) -> None:
         """Handles Socket.IO binary events: 451-["type", {_placeholder, num}]"""
+        self._ensure_io_loop()
         try:
             json_part = message.split("-", 1)[1]
             msg_data = json.loads(json_part)
@@ -473,10 +505,14 @@ class WebsocketClient:
                 except asyncio.TimeoutError:
                     logger.warning(f"Timeout waiting for binary data: {msg_type}")
                 except Exception as e:
-                    logger.error(f"Error receiving binary data for {msg_type}: {e}")
+                    logger.error(
+                        "Error receiving binary data for %s (%s)",
+                        msg_type,
+                        type(e).__name__,
+                    )
 
         except Exception as e:
-            logger.error(f"Error processing 451 message: {e}")
+            logger.error("Error processing 451 message (%s)", type(e).__name__)
 
     async def _decode_binary_message(self, binary_data: bytes, msg_type: str) -> Any:
         """Decodes and dispatches binary message payloads by type."""
@@ -489,6 +525,7 @@ class WebsocketClient:
                 logger.info("Authentication successful")
                 if isinstance(data, dict):
                     global_value.account_id = data.get("id") or data.get("accountId")
+                global_value.authorization_confirmed = True
                 self.reconnect_attempts = 0
                 global_value.connection_phase = "Получение данных"
                 await self._mark_connected_and_post_auth()
@@ -579,10 +616,18 @@ class WebsocketClient:
             return data
 
         except json.JSONDecodeError as e:
-            logger.error(f"JSON decode error for {msg_type}: {e}")
+            logger.error(
+                "JSON decode error for %s at position %s",
+                msg_type,
+                e.pos,
+            )
             return None
         except Exception as e:
-            logger.error(f"Error processing binary {msg_type}: {e}")
+            logger.error(
+                "Error processing binary %s (%s)",
+                msg_type,
+                type(e).__name__,
+            )
             return None
 
     # ------------------------------------------------------------------
@@ -635,6 +680,7 @@ class WebsocketClient:
         logger.error("Unauthorized: please use a valid SSID")
         global_value.ssl_Mutual_exclusion = False
         global_value.websocket_is_connected = False
+        global_value.authorization_confirmed = False
         global_value.check_websocket_if_error = True
         global_value.connection_phase = "Ошибка подключения"
         global_value.websocket_error_reason = "Unauthorized: please use a valid SSID"
@@ -645,6 +691,7 @@ class WebsocketClient:
         if global_value.websocket_is_connected:
             return
         logger.info(f"Authenticated & connected to: {self.url}")
+        global_value.authorization_confirmed = True
         global_value.websocket_is_connected = True
 
     async def _mark_connected_and_post_auth(self) -> None:
@@ -659,6 +706,7 @@ class WebsocketClient:
             logger.error("Post-auth setup failed (%s)", type(e).__name__)
 
     async def _restore_market_subscription(self) -> None:
+        self._ensure_io_loop()
         asset = self.api.current_asset
         period = self.api.current_period
         ws = self.websocket
@@ -672,6 +720,7 @@ class WebsocketClient:
         self._subscribed_market = market
 
     async def _send_post_auth_messages(self) -> None:
+        self._ensure_io_loop()
         ws = self.websocket
         if ws is None:
             return

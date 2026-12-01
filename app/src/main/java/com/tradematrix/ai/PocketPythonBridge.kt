@@ -1,61 +1,90 @@
 package com.tradematrix.ai
 
 import com.chaquo.python.Python
+import com.chaquo.python.PyObject
 import org.json.JSONObject
 
 object PocketPythonBridge {
-    private fun module() = Python.getInstance().getModule("bridge")
+    private class BridgeFailure(val code: String, message: String) : Exception(message)
 
-    fun connect(ssid: String): JSONObject {
-        if (ssid.isBlank()) {
-            return JSONObject().apply {
-                put("ok", false)
-                put("code", "AUTH_PARSE_ERROR")
-                put("error", "Полный пакет авторизации не введён")
-            }
+    private fun module(): PyObject {
+        TradeMatrixApplication.pythonStartupFailure()?.let {
+            throw BridgeFailure("PYTHON_STARTUP_ERROR", it)
         }
-        val result = try {
-            module().callAttr("connect", ssid).toString()
-        } catch (error: Exception) {
-            JSONObject().apply {
-                put("ok", false)
-                put("code", "PYTHON_BRIDGE_ERROR")
-                put("error", "Python bridge failed: ${error.javaClass.simpleName}")
-            }.toString()
+        if (!Python.isStarted()) {
+            throw BridgeFailure("PYTHON_STARTUP_ERROR", "Python runtime не инициализирован")
+        }
+
+        val python = try {
+            Python.getInstance()
+        } catch (_: Exception) {
+            throw BridgeFailure("PYTHON_STARTUP_ERROR", "Не удалось получить запущенный Python runtime")
         }
         return try {
-            JSONObject(result)
+            python.getModule("bridge")
         } catch (_: Exception) {
-            JSONObject().apply {
-                put("ok", false)
-                put("code", "PYTHON_BRIDGE_ERROR")
-                put("error", "Python bridge returned invalid JSON")
-            }
+            throw BridgeFailure("PYTHON_IMPORT_ERROR", "Не удалось импортировать bridge.py и PocketOption API")
         }
     }
 
-    fun connectionPhase(): String =
-        JSONObject(module().callAttr("connection_phase").toString()).optString("phase", "")
+    private fun invoke(method: String, vararg args: Any): JSONObject {
+        val result = try {
+            module().callAttr(method, *args).toString()
+        } catch (error: BridgeFailure) {
+            return errorResult(error.code, error.message ?: "Ошибка Python bridge")
+        } catch (_: Exception) {
+            return errorResult("PYTHON_CALL_ERROR", "Не удалось выполнить операцию Python bridge")
+        }
+
+        return try {
+            JSONObject(result)
+        } catch (_: Exception) {
+            errorResult("PYTHON_RESPONSE_ERROR", "Python bridge вернул некорректный ответ")
+        }
+    }
+
+    private fun errorResult(code: String, message: String) = JSONObject().apply {
+        put("ok", false)
+        put("code", code)
+        put("error", message)
+    }
+
+    fun connect(ssid: String): JSONObject {
+        if (ssid.isBlank()) {
+            return errorResult("AUTH_PARSE_ERROR", "Полный пакет авторизации не введён")
+        }
+        return invoke("connect", ssid)
+    }
+
+    fun connectionPhase(): String {
+        val result = invoke("connection_phase")
+        return result.optString("phase").ifBlank {
+            result.optString("error", "Не удалось получить состояние Python bridge")
+        }
+    }
 
     fun markConnected(): JSONObject =
-        JSONObject(module().callAttr("mark_connected").toString())
+        invoke("mark_connected")
 
     fun disconnect(): JSONObject =
-        JSONObject(module().callAttr("disconnect").toString())
+        invoke("disconnect")
 
     fun subscribe(asset: String, period: Int): JSONObject =
-        JSONObject(module().callAttr("subscribe", asset, period).toString())
+        invoke("subscribe", asset, period)
 
     fun market(asset: String, period: Int, offset: Int, countRequest: Int): JSONObject =
-        JSONObject(module().callAttr("market", asset, period, offset, countRequest).toString())
+        invoke("market", asset, period, offset, countRequest)
 
     fun quote(asset: String): JSONObject =
-        JSONObject(module().callAttr("quote", asset).toString())
+        invoke("quote", asset)
 
     fun deals(): JSONObject =
-        JSONObject(module().callAttr("deals").toString())
+        invoke("deals")
 
     fun status(): JSONObject =
-        JSONObject(module().callAttr("status").toString())
+        invoke("status")
+
+    fun diagnostics(): JSONObject =
+        invoke("diagnostics")
 }
 

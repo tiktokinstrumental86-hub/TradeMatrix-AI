@@ -256,17 +256,33 @@ def _disconnect_api():
     global _api
     if _api is not None:
         try:
-            _api.disconnect_websocket()
-        except Exception:
-            pass
+            stopped = _api.disconnect_websocket()
+        except Exception as exc:
+            raise RuntimeError(
+                f"WebSocket close failed ({type(exc).__name__})"
+            ) from None
+        if not stopped:
+            raise RuntimeError("WebSocket close timed out")
     _api = None
     global_value.SSID = None
+    global_value.websocket_is_connected = False
+    global_value.websocket_transport_open = False
+    global_value.authorization_confirmed = False
+    global_value.first_market_tick_received = False
 
 
 def connect(ssid):
     global _api
     with _lock:
-        _disconnect_api()
+        try:
+            _disconnect_api()
+        except Exception as exc:
+            global_value.connection_phase = "Ошибка подключения"
+            return _json({
+                "ok": False,
+                "code": "WEBSOCKET_CLOSE_ERROR",
+                "error": str(exc),
+            })
         global_value.connection_phase = "Проверка JSON"
         global_value.account_id = None
         payload, parse_error = _extract_auth_object(ssid)
@@ -367,14 +383,77 @@ def connection_phase():
     return _json({"phase": global_value.connection_phase})
 
 
+def _has_fresh_market_tick(api):
+    asset = getattr(api, "current_asset", None)
+    if not asset:
+        return False
+    ticks = api.get_realtime_ticks(asset, limit=1)
+    if not ticks:
+        return False
+    timestamp, price = ticks[-1]
+    if not isinstance(timestamp, (int, float)) or not isinstance(price, (int, float)):
+        return False
+    timestamp = api.time_sync.normalize_timestamp(timestamp)
+    age = api.get_server_timestamp() - timestamp
+    return price > 0 and -5 <= age <= 60
+
+
+def _normalize_candles(api, candles):
+    normalized = []
+    for candle in candles or []:
+        item = dict(candle)
+        key = "time" if "time" in item else "timestamp"
+        if key in item:
+            item[key] = api.time_sync.normalize_timestamp(item[key])
+        normalized.append(item)
+    return normalized
+
+
 def mark_connected():
-    global_value.connection_phase = "Подключено"
-    return _json({"ok": True})
+    with _lock:
+        api = _api
+        if (
+            api is None
+            or not global_value.websocket_transport_open
+            or not global_value.authorization_confirmed
+            or not api.check_connect()
+        ):
+            return _json({
+                "ok": False,
+                "code": "WEBSOCKET_NOT_AUTHORIZED",
+                "error": "Pocket Option authorization is not confirmed",
+            })
+        if not api.is_time_synced():
+            return _json({
+                "ok": False,
+                "code": "TIME_SYNC_UNAVAILABLE",
+                "error": "Pocket Option server time is not synchronized",
+            })
+        if (
+            not global_value.first_market_tick_received
+            or not _has_fresh_market_tick(api)
+        ):
+            global_value.connection_phase = "Получение данных"
+            return _json({
+                "ok": False,
+                "code": "MARKET_DATA_UNAVAILABLE",
+                "error": "Waiting for a fresh Pocket Option market tick",
+            })
+        global_value.connection_phase = "Подключено"
+        return _json({"ok": True})
 
 
 def disconnect():
     with _lock:
-        _disconnect_api()
+        try:
+            _disconnect_api()
+        except Exception as exc:
+            global_value.connection_phase = "Ошибка подключения"
+            return _json({
+                "ok": False,
+                "code": "WEBSOCKET_CLOSE_ERROR",
+                "error": str(exc),
+            })
         global_value.connection_phase = "Отключено"
     return _json({"ok": True})
 
@@ -424,25 +503,93 @@ def status():
             return _json({
                 "ok": True,
                 "connected": False,
+                "api_available": False,
+                "websocket_running": False,
                 "authorized": False,
+                "first_market_quote": False,
+                "market_data_fresh": False,
                 "websocket": "DISCONNECTED",
                 "time_synced": False,
                 "server_timestamp": 0,
             })
         try:
-            connected = bool(_api.check_connect())
+            websocket_running = bool(global_value.websocket_transport_open)
+            authorized = bool(
+                global_value.authorization_confirmed and _api.check_connect()
+            )
             synced = bool(_api.is_time_synced())
+            quote_received = bool(global_value.first_market_tick_received)
+            market_data = bool(
+                quote_received and synced and _has_fresh_market_tick(_api)
+            )
+            connected = bool(
+                websocket_running and authorized and synced and market_data
+            )
             return _json({
                 "ok": True,
                 "connected": connected,
-                "authorized": connected,
-                "websocket": "CONNECTED" if connected else "DISCONNECTED",
+                "api_available": True,
+                "websocket_running": websocket_running,
+                "authorized": authorized,
+                "first_market_quote": quote_received,
+                "market_data_fresh": market_data,
+                "websocket": "CONNECTED" if websocket_running else "DISCONNECTED",
                 "time_synced": synced,
                 "server_timestamp": _api.get_server_timestamp() if synced else 0,
                 "assets": _api.get_assets(),
             })
         except Exception as exc:
             return _json({"ok": False, "error": f"Connection status unavailable ({type(exc).__name__})"})
+
+
+def diagnostics():
+    """Return sanitized runtime stages without authentication payload values."""
+    with _lock:
+        api = _api
+        if api is None:
+            return _json({
+                "ok": True,
+                "api_available": False,
+                "websocket_running": False,
+                "authorized": False,
+                "first_market_quote": False,
+                "market_data_fresh": False,
+                "connected": False,
+                "phase": global_value.connection_phase,
+            })
+        try:
+            websocket_running = bool(global_value.websocket_transport_open)
+            authorized = bool(
+                global_value.authorization_confirmed and api.check_connect()
+            )
+            time_synced = bool(api.is_time_synced())
+            quote_received = bool(global_value.first_market_tick_received)
+            market_data_fresh = bool(
+                quote_received
+                and time_synced
+                and _has_fresh_market_tick(api)
+            )
+            return _json({
+                "ok": True,
+                "api_available": True,
+                "websocket_running": websocket_running,
+                "authorized": authorized,
+                "time_synced": time_synced,
+                "first_market_quote": quote_received,
+                "market_data_fresh": market_data_fresh,
+                "connected": bool(
+                    websocket_running
+                    and authorized
+                    and time_synced
+                    and market_data_fresh
+                ),
+                "phase": global_value.connection_phase,
+            })
+        except Exception as exc:
+            return _json({
+                "ok": False,
+                "error": f"Диагностика Pocket Option недоступна ({type(exc).__name__})",
+            })
 
 
 def quote(asset):
@@ -466,6 +613,7 @@ def quote(asset):
         timestamp, price = ticks[-1]
         if not isinstance(timestamp, (int, float)) or not isinstance(price, (int, float)):
             return _json({"ok": False, "connected": True, "symbol": symbol, "phase": global_value.connection_phase})
+        timestamp = api.time_sync.normalize_timestamp(timestamp)
         asset_info = api.get_assets().get(symbol, {})
         return _json({
             "ok": True,
@@ -521,8 +669,11 @@ def market(asset, period, offset, count_request):
                 "is_otc": symbol.lower().endswith("_otc"),
                 "period": int(period),
                 "server_timestamp": api.get_server_timestamp(),
-                "ticks": [[float(t[0]), float(t[1])] for t in ticks],
-                "candles": candles or [],
+                "ticks": [
+                    [api.time_sync.normalize_timestamp(t[0]), float(t[1])]
+                    for t in ticks
+                ],
+                "candles": _normalize_candles(api, candles),
             })
         except Exception as exc:
             return _json({

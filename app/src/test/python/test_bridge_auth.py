@@ -3,6 +3,7 @@ import asyncio
 import json
 import pathlib
 import sys
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -190,6 +191,29 @@ class BridgeAuthParserTest(unittest.TestCase):
         self.assertEqual(result["code"], "AUTH_REJECTED")
         self.assertNotIn("masked-session-token", json.dumps(result))
 
+    def test_connection_error_does_not_echo_session_secret(self):
+        secret = "sessionToken-do-not-log"
+
+        class FailingPocketOption:
+            def __init__(self, _packet):
+                pass
+
+            def connect(self):
+                raise RuntimeError(secret)
+
+            def disconnect_websocket(self):
+                return True
+
+        packet = (
+            '42["auth",{"sessionToken":"' + secret + '","uid":123}]'
+        )
+        with patch.object(self.bridge, "PocketOption", FailingPocketOption):
+            self.bridge._api = None
+            result = json.loads(self.bridge.connect(packet))
+
+        self.assertFalse(result["ok"])
+        self.assertNotIn(secret, json.dumps(result))
+
     def test_account_mode_is_unknown_when_packet_does_not_confirm_it(self):
         class AcceptedPocketOption:
             def __init__(self, _packet):
@@ -222,6 +246,10 @@ class BridgeAuthParserTest(unittest.TestCase):
 
     def test_quote_returns_latest_real_tick_and_catalog_identifier(self):
         class ConnectedAPI:
+            time_sync = types.SimpleNamespace(
+                normalize_timestamp=lambda timestamp: timestamp - 7200
+            )
+
             def check_connect(self):
                 return True
 
@@ -230,7 +258,7 @@ class BridgeAuthParserTest(unittest.TestCase):
 
             def get_realtime_ticks(self, asset, limit):
                 self.request = (asset, limit)
-                return [(1_700_000_000, 1.1), (1_700_000_001, 1.2)]
+                return [(1_700_007_200, 1.1), (1_700_007_201, 1.2)]
 
             def get_assets(self):
                 return {"EURUSD_otc": {"id": 42, "is_available": True}}
@@ -268,6 +296,97 @@ class BridgeAuthParserTest(unittest.TestCase):
         self.assertTrue(quote["connected"])
         self.assertNotIn("price", quote)
 
+    def test_connected_status_requires_a_fresh_market_tick(self):
+        class AuthenticatedAPI:
+            current_asset = "EURUSD"
+
+            def check_connect(self):
+                return True
+
+            def is_time_synced(self):
+                return True
+
+            def get_realtime_ticks(self, _asset, limit):
+                self.asserted_limit = limit
+                return []
+
+            def get_server_timestamp(self):
+                return 1_700_000_000
+
+            def get_assets(self):
+                return {}
+
+        api = AuthenticatedAPI()
+        with (
+            patch.object(self.bridge, "_api", api),
+            patch.object(
+                self.bridge.global_value,
+                "connection_phase",
+                "Получение данных",
+            ),
+            patch.object(
+                self.bridge.global_value, "websocket_transport_open", True
+            ),
+            patch.object(
+                self.bridge.global_value, "authorization_confirmed", True
+            ),
+        ):
+            marked = json.loads(self.bridge.mark_connected())
+            status = json.loads(self.bridge.status())
+
+        self.assertFalse(marked["ok"])
+        self.assertEqual(marked["code"], "MARKET_DATA_UNAVAILABLE")
+        self.assertFalse(status["connected"])
+        self.assertTrue(status["authorized"])
+        self.assertFalse(status["market_data_fresh"])
+
+    def test_connected_diagnostics_require_all_live_connection_stages(self):
+        class ConnectedAPI:
+            current_asset = "EURUSD"
+            time_sync = types.SimpleNamespace(normalize_timestamp=float)
+
+            def check_connect(self):
+                return True
+
+            def is_time_synced(self):
+                return True
+
+            def get_realtime_ticks(self, _asset, limit):
+                now = time.time()
+                return [(now, 1.25)] if limit else []
+
+            def get_server_timestamp(self):
+                return time.time()
+
+        api = ConnectedAPI()
+        with (
+            patch.object(self.bridge, "_api", api),
+            patch.object(
+                self.bridge.global_value, "authorization_confirmed", True
+            ),
+            patch.object(
+                self.bridge.global_value, "first_market_tick_received", True
+            ),
+            patch.object(
+                self.bridge.global_value, "websocket_transport_open", False
+            ),
+        ):
+            with_closed_socket = json.loads(self.bridge.diagnostics())
+            self.assertFalse(with_closed_socket["connected"])
+
+            self.bridge.global_value.websocket_transport_open = True
+            with_auth = json.loads(self.bridge.diagnostics())
+            self.assertTrue(with_auth["connected"])
+
+            self.bridge.global_value.authorization_confirmed = False
+            without_auth = json.loads(self.bridge.diagnostics())
+            self.assertFalse(without_auth["connected"])
+
+            self.bridge.global_value.authorization_confirmed = True
+            self.bridge.global_value.first_market_tick_received = False
+            without_quote = json.loads(self.bridge.diagnostics())
+            self.assertFalse(without_quote["connected"])
+
     def test_subscriptions_use_selected_symbol_and_candle_period(self):
         class ConnectedAPI:
             def __init__(self):
@@ -301,6 +420,9 @@ class BridgeAuthParserTest(unittest.TestCase):
         class ConnectedAPI:
             def __init__(self):
                 self.history_request = None
+                self.time_sync = types.SimpleNamespace(
+                    normalize_timestamp=lambda timestamp: timestamp
+                )
 
             def check_connect(self):
                 return True
@@ -347,6 +469,7 @@ class BridgeAuthParserTest(unittest.TestCase):
         client._subscribed_market = None
 
         async def restore_twice():
+            client._io_loop = asyncio.get_running_loop()
             await client._restore_market_subscription()
             await client._restore_market_subscription()
 
@@ -372,7 +495,11 @@ class BridgeAuthParserTest(unittest.TestCase):
         client._subscribed_market = ("EURUSD", 60)
         client._shutdown_requested = False
 
-        asyncio.run(client.websocket_listener(ClosedSocket()))
+        async def run_listener():
+            client._io_loop = asyncio.get_running_loop()
+            await client.websocket_listener(ClosedSocket())
+
+        asyncio.run(run_listener())
 
         self.assertIsNone(client._subscribed_market)
 

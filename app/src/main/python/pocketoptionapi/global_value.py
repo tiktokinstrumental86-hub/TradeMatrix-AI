@@ -2,6 +2,9 @@
 # Per-instance state (assets, deals, streams) lives in PocketOptionAPI.
 
 websocket_is_connected = False
+websocket_transport_open = False
+authorization_confirmed = False
+first_market_tick_received = False
 connection_phase = "Отключено"
 
 ssl_Mutual_exclusion = False

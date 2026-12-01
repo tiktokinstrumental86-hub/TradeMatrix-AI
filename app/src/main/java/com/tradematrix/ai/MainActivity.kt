@@ -1,53 +1,62 @@
 package com.tradematrix.ai
 
-import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.View
-import android.view.ViewGroup
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.Spinner
-import android.widget.Switch
-import android.widget.TextView
+import android.util.Log
 import android.widget.Toast
-import org.json.JSONArray
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private val prefs by lazy { getSharedPreferences("tradematrix_v14", MODE_PRIVATE) }
     private val executor = Executors.newSingleThreadExecutor()
     private val connectionProgressExecutor = Executors.newSingleThreadExecutor()
     private val quoteExecutor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
 
-    private lateinit var pairSpinner: Spinner
-    private lateinit var expirationSpinner: Spinner
-    private lateinit var pocketStatus: TextView
-    private lateinit var pocketResult: TextView
-    private lateinit var syncStatus: TextView
-    private lateinit var historyView: TextView
-    private lateinit var ssidInput: EditText
+    private var selectedPairIndex by mutableIntStateOf(0)
+    private var selectedExpirationIndex by mutableIntStateOf(0)
+    private var authInput by mutableStateOf("")
+    private var connectionStatusText by mutableStateOf(
+        "POCKET OPTION: DISCONNECTED\nАвторизация не подтверждена\nWebSocket отключён",
+    )
+    private var diagnosticsText by mutableStateOf("")
+    private var marketSyncStatusText by mutableStateOf(
+        "Валюты и экспирация выбираются вручную; для котировок требуется подключение.",
+    )
+    private var demoDealsStatusText by mutableStateOf("")
+    private var signalTimingText by mutableStateOf("Ожидание сигнала")
+    private var latestAnalysis by mutableStateOf<SourceAnalysisResult?>(null)
+    private var pocketSnapshot by mutableStateOf<MarketSnapshot?>(null)
+    private var pocketState by mutableStateOf(PocketConnectionState.DISCONNECTED)
+    private var pocketAccountConfirmed by mutableStateOf(false)
+    private var pocketAccountType by mutableStateOf("—")
+    private var historyItems by mutableStateOf<List<SignalHistoryItem>>(emptyList())
+    private val strategyFlags = mutableStateMapOf<String, Boolean>()
     private var pocketAssets = linkedMapOf<String, JSONObject>()
 
-    private var pocketAccountConfirmed = false
     private var pocketAccountId: String? = null
-    private var pocketAccountType = "—"
     private var pocketTimeSynced = false
+    private var pocketWebSocketRunning by mutableStateOf(false)
+    private var pocketAuthorizationConfirmed by mutableStateOf(false)
+    private var pocketFirstQuoteReceived by mutableStateOf(false)
+    private var pocketMarketDataFresh by mutableStateOf(false)
     private var pocketServerTimestamp = 0L
-    private var pocketState = PocketConnectionState.DISCONNECTED
-    private var pocketSnapshot: MarketSnapshot? = null
     private var signalExpiresMillis = 0L
     private var signalEndPrice: Double? = null
     private var signalResultChecked = false
@@ -56,6 +65,8 @@ class MainActivity : Activity() {
     private var refreshTick = 0
     private var connectionAttemptActive = false
     private var phaseQueryRunning = false
+    private var diagnosticsQueryRunning = false
+    private var lastDiagnosticsLog = ""
     private var quoteQueryRunning = false
     private var marketGeneration = 0
 
@@ -64,9 +75,6 @@ class MainActivity : Activity() {
 
     private val pocketLatestTimestamp: Long
         get() = pocketSnapshot?.timestampMillis?.div(1000) ?: 0L
-
-    private val pocketCandles: List<Candle>
-        get() = pocketSnapshot?.candles.orEmpty()
 
     private val connectionPhasePoll = object : Runnable {
         override fun run() {
@@ -81,7 +89,7 @@ class MainActivity : Activity() {
                 handler.post {
                     phaseQueryRunning = false
                     if (connectionAttemptActive && phase.isNotBlank()) {
-                        pocketStatus.text = "Состояние: $phase"
+                        connectionStatusText = "Состояние: $phase"
                         handler.postDelayed(this, 350)
                     }
                 }
@@ -102,147 +110,134 @@ class MainActivity : Activity() {
         }
     }
 
+    private val diagnosticsRunnable = object : Runnable {
+        override fun run() {
+            if (!diagnosticsQueryRunning) {
+                diagnosticsQueryRunning = true
+                connectionProgressExecutor.execute {
+                    val diagnostic = try {
+                        PocketPythonBridge.diagnostics()
+                    } catch (error: Exception) {
+                        JSONObject().apply {
+                            put("ok", false)
+                            put("error", "Вызов диагностики не выполнен (${error.javaClass.simpleName})")
+                        }
+                    }
+                    val report = buildString {
+                        append(TradeMatrixApplication.diagnosticReport())
+                        append("\nPocket Option API: ")
+                        append(if (diagnostic.optBoolean("api_available")) "ДОСТУПЕН" else "НЕ ИНИЦИАЛИЗИРОВАН")
+                        append("\nWebSocket: ")
+                        append(if (diagnostic.optBoolean("websocket_running")) "ОТКРЫТ" else "НЕ ОТКРЫТ")
+                        append("\nАвторизация: ")
+                        append(if (diagnostic.optBoolean("authorized")) "ПОДТВЕРЖДЕНА СЕРВЕРОМ" else "НЕ ПОДТВЕРЖДЕНА")
+                        append("\nПервая реальная котировка: ")
+                        append(if (diagnostic.optBoolean("first_market_quote")) "ПОЛУЧЕНА" else "НЕ ПОЛУЧЕНА")
+                        append("\nАктуальность котировки выбранного инструмента: ")
+                        append(if (diagnostic.optBoolean("market_data_fresh")) "АКТУАЛЬНА" else "НЕТ ДАННЫХ")
+                        append("\nСинхронизация времени: ")
+                        append(if (diagnostic.optBoolean("time_synced")) "ПОДТВЕРЖДЕНА" else "НЕ ПОДТВЕРЖДЕНА")
+                        append("\nСостояние: ")
+                        append(diagnostic.optString("phase", "НЕИЗВЕСТНО"))
+                        if (!diagnostic.optBoolean("ok", false)) {
+                            append("\nОшибка: ")
+                            append(diagnostic.optString("error", "неизвестная ошибка"))
+                        }
+                    }
+                    handler.post {
+                        diagnosticsQueryRunning = false
+                        pocketWebSocketRunning = diagnostic.optBoolean("websocket_running")
+                        pocketAuthorizationConfirmed = diagnostic.optBoolean("authorized")
+                        pocketFirstQuoteReceived = diagnostic.optBoolean("first_market_quote")
+                        pocketMarketDataFresh = diagnostic.optBoolean("market_data_fresh")
+                        if (
+                            pocketState == PocketConnectionState.CONNECTED &&
+                            (!pocketWebSocketRunning || !pocketAuthorizationConfirmed ||
+                                !pocketFirstQuoteReceived || !pocketMarketDataFresh)
+                        ) {
+                            pocketState = if (pocketWebSocketRunning && pocketAuthorizationConfirmed) {
+                                PocketConnectionState.RECEIVING_QUOTES
+                            } else {
+                                PocketConnectionState.RECONNECTING
+                            }
+                            updatePocketStatus("Проверка этапов авторизации и получения котировки")
+                        }
+                        diagnosticsText = report
+                        if (report != lastDiagnosticsLog) {
+                            Log.i("TradeMatrixDiag", report.replace('\n', ';'))
+                            lastDiagnosticsLog = report
+                        }
+                    }
+                }
+            }
+            handler.postDelayed(this, 2_000)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 24, 24, 24)
-            setBackgroundColor(0xFF151A1F.toInt())
-        }
-        val scroll = ScrollView(this).apply { setBackgroundColor(0xFF151A1F.toInt()) }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF151A1F.toInt())
-        }
-        scroll.addView(content)
-
-        content.addView(title("Trade Matrix AI", 28f))
-        content.addView(title("Аналитический сканер · Pocket Option", 14f))
-
-        content.addView(title("Валютная пара", 18f))
-        pairSpinner = Spinner(this)
-        val pairs = MarketDataRepository.instruments.map { it.displayName }
-        pairSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, pairs)
-        pairSpinner.setSelection(prefs.getInt("selectedPair", 0).coerceIn(0, pairs.lastIndex))
-        content.addView(pairSpinner)
-
-        content.addView(title("Время экспирации", 18f))
-        expirationSpinner = Spinner(this)
-        val expirations = MarketDataRepository.expirations.map { it.second }
-        expirationSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, expirations)
+        selectedPairIndex = prefs.getInt("selectedPair", 0)
+            .coerceIn(0, MarketDataRepository.instruments.lastIndex)
         val savedExpiration = prefs.getInt("expirationSeconds", 60)
-        val expIndex = MarketDataRepository.expirations.indexOfFirst { it.first == savedExpiration }.let {
-            if (it >= 0) it else 0
+        selectedExpirationIndex = MarketDataRepository.expirations.indexOfFirst { it.first == savedExpiration }
+            .coerceAtLeast(0)
+        listOf("useLevels", "usePriceAction", "useRsi", "useTrend", "useVolatility").forEach { key ->
+            strategyFlags[key] = prefs.getBoolean(
+                key,
+                key == "useLevels" || key == "usePriceAction" || key == "useRsi",
+            )
         }
-        expirationSpinner.setSelection(expIndex)
-        content.addView(expirationSpinner)
+        historyItems = SignalHistoryStore.load(prefs)
+        diagnosticsText = TradeMatrixApplication.diagnosticReport()
+        window.statusBarColor = Color(0xFF080D17).toArgb()
+        window.navigationBarColor = Color(0xFF111A29).toArgb()
 
-        content.addView(title("POCKET OPTION", 20f))
-        content.addView(Button(this).apply {
-            text = "ПОДКЛЮЧИТЬ POCKET OPTION"
-            setOnClickListener {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://pocketoption.com/en/cabinet/demo-quick-high-low")))
-            }
-        })
-        ssidInput = EditText(this).apply {
-            hint = "Вставьте полный пакет авторизации Pocket Option"
-            setTextColor(0xFFFFFFFF.toInt())
-            setHintTextColor(0xFF9AA7B2.toInt())
-            setBackgroundColor(0xFF232A31.toInt())
-            setPadding(20, 16, 20, 16)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
-        }
-        content.addView(ssidInput)
-        content.addView(Button(this).apply {
-            text = "ПОДКЛЮЧИТЬ POCKET OPTION"
-            setOnClickListener { verifyPocketAccount() }
-        })
-        pocketStatus = TextView(this).apply {
-            text = "POCKET OPTION: DISCONNECTED\nТип аккаунта: —\nID аккаунта: не получен\n" +
-                "Авторизация: не подтверждена\nWebSocket: отключён\nКотировки: недоступны\n" +
-                "Последнее обновление: —\nСинхронизация времени: не подтверждена"
-            textSize = 14f
-            setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(0xFF232A31.toInt())
-            setPadding(12, 12, 12, 12)
-        }
-        content.addView(pocketStatus)
-        content.addView(Button(this).apply {
-            text = "ПОЛУЧИТЬ СИГНАЛ POCKET OPTION"
-            setOnClickListener { requestPocketSignal() }
-        })
-        pocketResult = TextView(this)
-        content.addView(resultText(pocketResult, "POCKET РЕЗУЛЬТАТ\nПодключение ещё не подтверждено"))
-        syncStatus = TextView(this).apply {
-            text = "Синхронизация: ручной режим\nВалюта и экспирация выбираются вручную."
-            textSize = 13f
-            setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(0xFF232A31.toInt())
-            setPadding(12, 12, 12, 12)
-        }
-        content.addView(syncStatus)
-
-        content.addView(title("Факторы анализа", 18f))
-        linkedMapOf(
-            "useLevels" to "Support / resistance",
-            "usePriceAction" to "Pin Bar / Engulfing",
-            "useRsi" to "RSI",
-            "useTrend" to "Краткосрочный тренд",
-            "useVolatility" to "Волатильность",
-        ).forEach { (key, label) ->
-            content.addView(Switch(this).apply {
-                text = label
-                setTextColor(0xFFFFFFFF.toInt())
-                isChecked = prefs.getBoolean(key, key == "useLevels" || key == "usePriceAction" || key == "useRsi")
-                setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply() }
-            })
+        setContent {
+            TradeMatrixApp(
+                    selectedPair = selectedPairIndex,
+                    selectedExpiration = selectedExpirationIndex,
+                    connectionStatus = connectionStatusText,
+                    accountType = pocketAccountType,
+                    authorizationConfirmed = pocketAuthorizationConfirmed,
+                    websocketConnected = pocketWebSocketRunning,
+                    firstQuoteReceived = pocketFirstQuoteReceived,
+                    freshQuoteReceived = pocketMarketDataFresh,
+                    snapshot = pocketSnapshot,
+                    analysis = latestAnalysis,
+                    signalTiming = signalTimingText,
+                    marketSyncStatus = marketSyncStatusText,
+                    demoDealsStatus = demoDealsStatusText,
+                    history = historyItems,
+                    authInput = authInput,
+                    onAuthInputChange = { authInput = it },
+                    diagnostics = diagnosticsText,
+                    strategyFlags = strategyFlags,
+                    onPairSelected = ::selectPair,
+                    onExpirationSelected = ::selectExpiration,
+                    onConnectPocket = ::verifyPocketAccount,
+                    onOpenPocket = {
+                        startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://pocketoption.com/en/cabinet/demo-quick-high-low"),
+                            ),
+                        )
+                    },
+                    onRequestSignal = ::requestPocketSignal,
+                    onStrategyChanged = ::updateStrategy,
+            )
         }
 
-        content.addView(title("История сигналов", 18f))
-        historyView = TextView(this).apply {
-            text = formatHistory()
-            textSize = 14f
-            setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(0xFF232A31.toInt())
-            setPadding(12, 12, 12, 12)
-        }
-        content.addView(historyView)
-
-        pairSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                prefs.edit().putInt("selectedPair", position).apply()
-                marketGeneration++
-                pocketSnapshot = null
-                if (pocketAccountConfirmed) subscribePocketPair()
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-        expirationSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                MarketDataRepository.expirations.getOrNull(position)?.first?.let {
-                    prefs.edit().putInt("expirationSeconds", it).apply()
-                }
-                pocketSnapshot = pocketSnapshot?.copy(expirationSeconds = currentExpiration().first)
-                if (pocketAccountConfirmed) refreshPocketMarket(showErrors = false)
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
-
+        handler.post(diagnosticsRunnable)
         handler.postDelayed(refreshRunnable, 1_000)
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(refreshRunnable)
         handler.removeCallbacks(connectionPhasePoll)
+        handler.removeCallbacks(diagnosticsRunnable)
         connectionAttemptActive = false
-        ssidInput.text?.clear()
+        authInput = ""
         executor.execute {
             try {
                 PocketPythonBridge.disconnect()
@@ -256,33 +251,52 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun title(text: String, size: Float = 18f): TextView = TextView(this).apply {
-        this.text = text
-        textSize = size
-        setTextColor(0xFFFFFFFF.toInt())
-        setPadding(0, 14, 0, 6)
+    private fun selectPair(position: Int) {
+        if (position !in MarketDataRepository.instruments.indices || position == selectedPairIndex) return
+        selectedPairIndex = position
+        prefs.edit().putInt("selectedPair", position).apply()
+        marketGeneration++
+        pocketSnapshot = null
+        latestAnalysis = null
+        signalTimingText = "Ожидание сигнала"
+        signalExpiresMillis = 0L
+        if (pocketAccountConfirmed) subscribePocketPair()
     }
 
-    private fun resultText(view: TextView, text: String): TextView = view.apply {
-        this.text = text
-        textSize = 16f
-        setTextColor(0xFFFFFFFF.toInt())
-        setBackgroundColor(0xFF232A31.toInt())
-        setPadding(12, 12, 12, 12)
+    private fun selectExpiration(position: Int) {
+        val expiration = MarketDataRepository.expirations.getOrNull(position) ?: return
+        if (position == selectedExpirationIndex) return
+        selectedExpirationIndex = position
+        prefs.edit().putInt("expirationSeconds", expiration.first).apply()
+        pocketSnapshot = pocketSnapshot?.copy(expirationSeconds = expiration.first)
+        latestAnalysis = null
+        signalTimingText = "Ожидание сигнала"
+        signalExpiresMillis = 0L
+        if (pocketAccountConfirmed) refreshPocketMarket(showErrors = false)
+    }
+
+    private fun updateStrategy(key: String, enabled: Boolean) {
+        if (key !in strategyFlags) return
+        strategyFlags[key] = enabled
+        prefs.edit().putBoolean(key, enabled).apply()
     }
 
     private fun verifyPocketAccount() {
-        val ssid = ssidInput.text?.toString()?.trim().orEmpty()
-        ssidInput.text?.clear()
+        val ssid = authInput.trim()
+        authInput = ""
         if (ssid.isBlank()) {
-            pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nВставьте полный пакет авторизации."
+            connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nВставьте полный пакет авторизации."
             return
         }
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
         pocketAccountConfirmed = false
+        pocketWebSocketRunning = false
+        pocketAuthorizationConfirmed = false
+        pocketFirstQuoteReceived = false
+        pocketMarketDataFresh = false
         pocketAccountId = null
         connectionAttemptActive = true
-        pocketStatus.text = "Состояние: Проверка JSON"
+        connectionStatusText = "Состояние: Проверка авторизации JSON"
         handler.removeCallbacks(connectionPhasePoll)
         handler.postDelayed(connectionPhasePoll, 250)
         executor.execute {
@@ -291,8 +305,8 @@ class MainActivity : Activity() {
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
-                    put("code", "PYTHON_BRIDGE_ERROR")
-                    put("error", "Python bridge unavailable: ${error.javaClass.simpleName}")
+                    put("code", "ANDROID_BRIDGE_CALL_ERROR")
+                    put("error", "Ошибка вызова PocketPythonBridge.connect (${error.javaClass.simpleName})")
                 }
             }
             handler.post {
@@ -300,6 +314,7 @@ class MainActivity : Activity() {
                 handler.removeCallbacks(connectionPhasePoll)
                 if (result.optBoolean("ok", false)) {
                     pocketAccountConfirmed = true
+                    pocketAuthorizationConfirmed = result.optString("authorization") == "CONFIRMED"
                     pocketAccountId = result.optString("account_id").takeIf { it.isNotBlank() }
                     pocketAccountType = result.optString("account_type", "—")
                     pocketTimeSynced = result.optBoolean("time_synced", false)
@@ -313,7 +328,7 @@ class MainActivity : Activity() {
                     pocketAccountId = null
                     pocketState = PocketConnectionState.ERROR
                     val code = result.optString("code", "WEBSOCKET_CONNECT_ERROR")
-                    pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
+                    connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
                         "$code\n" +
                         result.optString("error", "PocketOptionApi did not confirm the session")
                 }
@@ -338,7 +353,7 @@ class MainActivity : Activity() {
                 if (timeframes != null && timeframes.length() > 0) expirationSyncAvailable = true
             }
         }
-        syncStatus.text = if (syncedNames.isEmpty()) {
+        marketSyncStatusText = if (syncedNames.isEmpty()) {
             "POCKET OPTION SYNC\nASSETS: MANUAL SELECTION\n" +
                 "EXPIRATION: MANUAL SELECTION\nИспользуется ручной список."
         } else {
@@ -361,7 +376,8 @@ class MainActivity : Activity() {
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
-                    put("error", "Не удалось подписаться на рыночные данные")
+                    put("code", "ANDROID_BRIDGE_CALL_ERROR")
+                    put("error", "Ошибка вызова bridge при подписке (${error.javaClass.simpleName})")
                 }
             }
             handler.post {
@@ -376,7 +392,8 @@ class MainActivity : Activity() {
                     } else {
                         PocketConnectionState.ERROR
                     }
-                    pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
+                    connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
+                        result.optString("code").takeIf { it.isNotBlank() }?.plus("\n").orEmpty() +
                         result.optString("error", "Не удалось подписаться на котировки")
                 }
             }
@@ -399,7 +416,11 @@ class MainActivity : Activity() {
             PocketConnectionState.ERROR -> "ОШИБКА ПОДКЛЮЧЕНИЯ"
         }
         val connected = pocketAccountConfirmed &&
+            pocketWebSocketRunning &&
+            pocketAuthorizationConfirmed &&
             pocketTimeSynced &&
+            pocketFirstQuoteReceived &&
+            pocketMarketDataFresh &&
             pocketState == PocketConnectionState.CONNECTED &&
             snapshot?.currentPrice != null &&
             snapshot.candles.size >= 2 &&
@@ -410,15 +431,15 @@ class MainActivity : Activity() {
             (System.currentTimeMillis() - pocketLatestTimestampMillis()) in 0..MarketDataRepository.MAX_QUOTE_AGE_MILLIS
         val instrument = currentInstrument()
         val assetInfo = pocketAssets[instrument.symbol]
-        pocketStatus.text =
+        connectionStatusText =
             "POCKET OPTION: ${if (connected) "CONNECTED" else "DISCONNECTED"}\n" +
             "Состояние: $stateText\n" +
-            "Авторизация: ${if (pocketAccountConfirmed) "подтверждена" else "не подтверждена"} · " +
+            "Авторизация: ${if (pocketAuthorizationConfirmed) "подтверждена" else "не подтверждена"} · " +
             "Аккаунт: $pocketAccountType\n" +
-            "WebSocket: ${if (pocketAccountConfirmed && pocketState != PocketConnectionState.RECONNECTING && pocketState != PocketConnectionState.ERROR) "подключён" else "отключён"} · " +
+            "WebSocket: ${if (pocketWebSocketRunning) "подключён" else "отключён"} · " +
             "DEMO: ${if (pocketAccountType == "DEMO") "да" else "не подтверждён"}\n" +
             "Инструмент: ${instrument.displayName} · ${if (instrument.isOtc) "OTC" else "обычный"} · " +
-            "ID: ${assetInfo?.optString("id")?.takeIf { it.isNotBlank() } ?: "—"}\n" +
+            "Доступность: ${if (assetInfo != null) "есть" else "ожидание"}\n" +
             "Экспирация: ${currentExpiration().second}\n" +
             "Цена: ${if (quotes) validPrice(pocketLatestPrice ?: Double.NaN) else "ожидание котировки"}\n" +
             "$detail"
@@ -435,7 +456,7 @@ class MainActivity : Activity() {
     private fun refreshPocketMarket(showErrors: Boolean, onComplete: (() -> Unit)? = null) {
         if (!pocketAccountConfirmed) {
             pocketState = PocketConnectionState.ERROR
-            pocketStatus.text = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nPocket Option не авторизован"
+            connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nPocket Option не авторизован"
             onComplete?.invoke()
             return
         }
@@ -451,6 +472,7 @@ class MainActivity : Activity() {
                 if (!subscribed.optBoolean("ok", false)) {
                     JSONObject().apply {
                         put("ok", false)
+                        put("code", subscribed.optString("code", "SUBSCRIPTION_ERROR"))
                         put("error", subscribed.optString("error", "Не удалось подписаться на котировки"))
                     }
                 } else {
@@ -459,7 +481,8 @@ class MainActivity : Activity() {
             } catch (error: Exception) {
                 JSONObject().apply {
                     put("ok", false)
-                    put("error", "Не удалось получить рыночные данные")
+                    put("code", "ANDROID_BRIDGE_CALL_ERROR")
+                    put("error", "Ошибка вызова bridge при запросе рыночных данных (${error.javaClass.simpleName})")
                 }
             }
             handler.post {
@@ -534,9 +557,10 @@ class MainActivity : Activity() {
                         !result.optBoolean("connected", false) -> PocketConnectionState.RECONNECTING
                         else -> PocketConnectionState.RECEIVING_QUOTES
                     }
-                    pocketStatus.text = "POCKET OPTION: DISCONNECTED\nСостояние: " +
+                    connectionStatusText = "POCKET OPTION: DISCONNECTED\nСостояние: " +
                         "${if (pocketState == PocketConnectionState.RECONNECTING) "ПЕРЕПОДКЛЮЧЕНИЕ" else "ОЖИДАНИЕ РЫНОЧНЫХ ДАННЫХ"}\n" +
-                        "Для выбранного инструмента данные пока недоступны"
+                        result.optString("code").takeIf { it.isNotBlank() }?.plus("\n").orEmpty() +
+                        result.optString("error", "Для выбранного инструмента данные пока недоступны")
                     if (showErrors) Toast.makeText(this, "Не удалось получить актуальные данные Pocket Option", Toast.LENGTH_LONG).show()
                 }
                 onComplete?.invoke()
@@ -552,15 +576,27 @@ class MainActivity : Activity() {
         quoteExecutor.execute {
             val result = try {
                 PocketPythonBridge.quote(symbol)
-            } catch (_: Exception) {
-                JSONObject()
+            } catch (error: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("connected", false)
+                    put("code", "ANDROID_BRIDGE_CALL_ERROR")
+                    put("error", "Ошибка вызова bridge при запросе цены (${error.javaClass.simpleName})")
+                }
             }
             handler.post {
                 quoteQueryRunning = false
                 if (!pocketAccountConfirmed || generation != marketGeneration || symbol != pocketSymbol()) return@post
                 if (!result.optBoolean("connected", false)) {
+                    pocketWebSocketRunning = false
+                    pocketAuthorizationConfirmed = false
+                    pocketMarketDataFresh = false
                     pocketState = PocketConnectionState.RECONNECTING
-                    updatePocketStatus("Восстановление соединения Pocket Option…")
+                    val code = result.optString("code")
+                    val detail = result.optString("error").ifBlank {
+                        "Восстановление соединения Pocket Option…"
+                    }
+                    updatePocketStatus(if (code.isBlank()) detail else "$code · $detail")
                     return@post
                 }
                 pocketTimeSynced = result.optBoolean("time_synced", pocketTimeSynced)
@@ -633,20 +669,8 @@ class MainActivity : Activity() {
         signalEndPrice = null
         signalResultChecked = false
         val countdown = formatCountdown(signalExpiresMillis - formationMillis)
-        pocketResult.text = formatSourceResult("POCKET OPTION", instrument.displayName, expiration.second, result) +
-            "\nВремя формирования: ${formatMillis(formationMillis)}" +
-            "\nПредполагаемый вход: ${formatMillis(formationMillis)}" +
-            "\nОкончание сигнала: ${formatMillis(signalExpiresMillis)}" +
-            "\nОбратный отсчёт: $countdown" +
-            "\nЦена окончания: —" +
-            "\nРасчётный результат: ОЖИДАЕТ ОКОНЧАНИЯ ЭКСПИРАЦИИ"
-        pocketResult.setTextColor(
-            when (result.direction) {
-                Direction.CALL -> 0xFF35D07F.toInt()
-                Direction.PUT -> 0xFFFF5A67.toInt()
-                null -> 0xFFB0BAC5.toInt()
-            }
-        )
+        latestAnalysis = result
+        signalTimingText = "Вход ${formatMillis(formationMillis)} · до экспирации $countdown"
         addHistory(
             SignalHistoryItem(
                 atMillis = System.currentTimeMillis(),
@@ -689,13 +713,9 @@ class MainActivity : Activity() {
             } else {
                 "Расчётный результат: не определён — котировка на окончании недоступна"
             }
-            pocketResult.text = pocketResult.text.toString()
-                .replace(Regex("Обратный отсчёт:.*"), "Обратный отсчёт: $countdown")
-                .replace(Regex("Цена окончания:.*"), "Цена окончания: ${validPrice(signalEndPrice ?: Double.NaN)}")
-                .replace(Regex("Расчётный результат:.*"), resultText)
+            signalTimingText = "$resultText · котировка: ${validPrice(signalEndPrice ?: Double.NaN)}"
         } else if (remaining > 0) {
-            pocketResult.text = pocketResult.text.toString()
-                .replace(Regex("Обратный отсчёт:.*"), "Обратный отсчёт: $countdown")
+            signalTimingText = "Вход ${formatMillis(signalExpiresMillis - currentExpiration().first * 1000L)} · до экспирации $countdown"
         }
     }
 
@@ -723,28 +743,15 @@ class MainActivity : Activity() {
                 val openCount = result.optJSONArray("open")?.length() ?: 0
                 val closedCount = result.optJSONArray("closed")?.length() ?: 0
                 val pendingCount = result.optJSONArray("pending")?.length() ?: 0
-                syncStatus.text = syncStatus.text.toString() +
-                    "\nDEMO DEALS: open=$openCount, closed=$closedCount, pending=$pendingCount"
+                demoDealsStatusText = "DEMO DEALS: open=$openCount · closed=$closedCount · pending=$pendingCount"
             }
         }
     }
 
-    private fun formatSourceResult(source: String, pair: String, expiration: String, result: SourceAnalysisResult): String {
-        val direction = result.direction?.name ?: "НЕТ СИГНАЛА"
-        val confidence = result.confidencePercent?.let { "$it% (не вероятность прибыли)" } ?: "—"
-        val reasons = if (result.reasons.isEmpty()) result.reason else result.reasons.joinToString("\n")
-        return "$direction\nИсточник: $source\nПара: $pair\nЭкспирация: $expiration\n" +
-            "Цена: ${validPrice(result.price)}\nВремя: ${formatMillis(result.timestampMillis)}\n" +
-            "Возраст: ${sourceAge(result.timestampMillis)} мин\nСвечей: ${result.candleCount}\n" +
-            "Уверенность: $confidence\nПричины:\n$reasons"
-    }
-
-    private fun currentInstrument() = MarketDataRepository.instruments[pairSpinner.selectedItemPosition]
-    private fun currentExpiration() = MarketDataRepository.expirations[expirationSpinner.selectedItemPosition]
+    private fun currentInstrument() = MarketDataRepository.instruments[selectedPairIndex]
+    private fun currentExpiration() = MarketDataRepository.expirations[selectedExpirationIndex]
     private fun validPrice(price: Double): String =
         if (price.isFinite() && price > 0) "%.5f".format(Locale.US, price) else "—"
-    private fun sourceAge(timestampMillis: Long): String =
-        if (timestampMillis <= 0) "—" else ((System.currentTimeMillis() - timestampMillis).coerceAtLeast(0) / 60_000).toString()
     private fun formatMillis(timestampMillis: Long): String =
         if (timestampMillis <= 0) "—"
         else SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(timestampMillis))
@@ -763,29 +770,6 @@ class MainActivity : Activity() {
 
     private fun addHistory(item: SignalHistoryItem) {
         SignalHistoryStore.add(prefs, item)
-        historyView.text = formatHistory()
-    }
-
-    private fun formatHistory(): String {
-        val items = SignalHistoryStore.load(prefs)
-        if (items.isEmpty()) return "Сигналов пока нет"
-        val buyCount = items.count { it.direction == "CALL" }
-        val sellCount = items.count { it.direction == "PUT" }
-        val calculated = items.count { it.type == "CALCULATED" }
-        val confirmed = items.count { it.type == "DEMO_CONFIRMED" }
-        val wins = items.count { it.outcome == "WIN" }
-        val losses = items.count { it.outcome == "LOSS" }
-        val otcCount = items.count { it.isOtc }
-        val resolved = wins + losses
-        val successPercent = if (resolved > 0) wins * 100 / resolved else null
-        val stats = "Статистика: всего=${items.size}, BUY=$buyCount, SELL=$sellCount, " +
-            "WIN=$wins, LOSS=$losses, успех=${successPercent?.let { "$it%" } ?: "—"}, " +
-            "OTC=$otcCount, расчётные=$calculated, подтвержденные=$confirmed"
-        val formatter = SimpleDateFormat("MM-dd HH:mm", Locale.US)
-        val lines = items.joinToString("\n") {
-            val confidence = it.confidencePercent?.let { value -> " · $value%" } ?: ""
-            "${formatter.format(Date(it.atMillis))} · ${it.symbol} · ${it.expirationLabel} · ${it.result}$confidence"
-        }
-        return "$stats\n$lines"
+        historyItems = SignalHistoryStore.load(prefs)
     }
 }

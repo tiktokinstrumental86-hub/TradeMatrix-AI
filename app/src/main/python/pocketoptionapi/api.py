@@ -1,8 +1,10 @@
 """Module for Pocket Option API."""
 import asyncio
+from concurrent.futures import TimeoutError as FutureTimeoutError
 import time
 import json
 import logging
+import math
 import threading
 import requests
 import ssl
@@ -42,7 +44,10 @@ class PocketOptionAPI(object):
         self.proxies = proxies
         self.buy_successful = None
 
+        self.time_sync = TimeSynchronizer()
         self.websocket_client = WebsocketClient(self)
+        self._io_loop = None
+        self._send_lock = threading.Lock()
 
         # Threading events for request-response patterns
         self._history_data_event = threading.Event()
@@ -82,46 +87,101 @@ class PocketOptionAPI(object):
 
     def send_websocket_request(self, name, msg, request_id="", no_force_send=True):
         data = f'42{json.dumps(msg)}'
-
-        while (global_value.ssl_Mutual_exclusion or global_value.ssl_Mutual_exclusion_write) and no_force_send:
-            pass
-        global_value.ssl_Mutual_exclusion_write = True
-
-        loop = asyncio.new_event_loop()
-        try:
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(self.websocket.send_message(data))
-            logger.debug("send_websocket_request: name=%s", name)
-        finally:
-            global_value.ssl_Mutual_exclusion_write = False
-            loop.close()
+        with self._send_lock:
+            self._run_on_io_loop(self.websocket.send_message(data))
+        logger.debug("send_websocket_request: name=%s", name)
 
     def send_subfor(self, asset: str):
         """Sends subfor subscription from a sync context (threaded)."""
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(self.websocket.send_subfor(asset))
+        with self._send_lock:
+            self._run_on_io_loop(self.websocket.send_subfor(asset))
 
-    def start_websocket(self):
+    async def _send_market_subscription(self, asset: str, period: int) -> None:
+        change_symbol = ["changeSymbol", {"asset": asset, "period": period}]
+        await self.websocket.send_message(f'42{json.dumps(change_symbol)}')
+        await self.websocket.send_subfor(asset)
+
+    def subscribe_market(self, asset: str, period: int) -> None:
+        """Send changeSymbol and subfor sequentially on the connection loop."""
+        with self._send_lock:
+            self._run_on_io_loop(self._send_market_subscription(asset, period))
+
+    def _run_on_io_loop(self, coroutine, timeout: float = 10.0):
+        loop = self._io_loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            coroutine.close()
+            raise ConnectionError("WebSocket I/O loop is not running")
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is loop:
+            coroutine.close()
+            raise RuntimeError("Synchronous WebSocket operation called from its I/O loop")
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+        except Exception:
+            coroutine.close()
+            raise
+        try:
+            return future.result(timeout=timeout)
+        except FutureTimeoutError:
+            future.cancel()
+            raise TimeoutError("Timed out waiting for WebSocket I/O loop") from None
+
+    def run_websocket_loop(self):
+        """Own the connection loop until the WebSocket client exits."""
         global_value.websocket_is_connected = False
+        global_value.websocket_transport_open = False
+        global_value.authorization_confirmed = False
+        global_value.first_market_tick_received = False
         global_value.check_websocket_if_error = False
         global_value.websocket_error_reason = None
 
         loop = asyncio.new_event_loop()
+        self._io_loop = loop
         asyncio.set_event_loop(loop)
-        loop.run_until_complete(self.websocket.connect())
-        loop.run_forever()
+        try:
+            loop.run_until_complete(self.websocket.connect())
+        except Exception as error:
+            logger.error(
+                "WebSocket connection loop failed (%s)",
+                type(error).__name__,
+            )
+            global_value.check_websocket_if_error = True
+            global_value.websocket_error_reason = (
+                f"WebSocket connection failed ({type(error).__name__})"
+            )
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            self._io_loop = None
+            asyncio.set_event_loop(None)
+            loop.close()
+            self.websocket_client._io_loop = None
 
-        while True:
-            try:
-                if global_value.check_websocket_if_error:
-                    return False, global_value.websocket_error_reason
-                if global_value.websocket_is_connected is False:
-                    return False, "Websocket connection closed."
-                elif global_value.websocket_is_connected is True:
-                    return True, None
-            except:
-                pass
+    def start_websocket(self, timeout: float = 30.0):
+        """Start the connection loop in a thread and wait for auth or failure."""
+        self.websocket_thread = threading.Thread(
+            target=self.run_websocket_loop, daemon=True
+        )
+        self.websocket_thread.start()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if global_value.check_websocket_if_error:
+                return False, global_value.websocket_error_reason
+            if global_value.websocket_is_connected:
+                return True, None
+            time.sleep(0.1)
+        return False, "Connection timeout"
 
     def connect(self):
         global_value.ssl_Mutual_exclusion = False
@@ -131,20 +191,20 @@ class PocketOptionAPI(object):
         if not check_websocket:
             return check_websocket, websocket_reason
 
-        self.time_sync.server_timestamps = None
-        while True:
-            try:
-                if self.time_sync.server_timestamps is not None:
-                    break
-            except:
-                pass
-        return True, None
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            if self.time_sync.is_synced():
+                return True, None
+            if global_value.check_websocket_if_error:
+                return False, global_value.websocket_error_reason
+            time.sleep(0.1)
+        return False, "Pocket Option time synchronization timeout"
 
     async def close(self, error=None):
         await self.websocket.on_close(error)
 
     def websocket_alive(self):
-        return self.websocket_thread.is_alive()
+        return self.websocket_thread is not None and self.websocket_thread.is_alive()
 
     # ------------------------------------------------------------------
     # Channel properties
@@ -189,6 +249,19 @@ class PocketOptionAPI(object):
 
     def _on_stream_tick(self, asset: str, timestamp: float, price: float) -> None:
         """Stores a real-time tick in the per-asset ring buffer."""
+        try:
+            timestamp = float(timestamp)
+            price = float(price)
+        except (TypeError, ValueError):
+            return
+        if (
+            not math.isfinite(timestamp)
+            or not math.isfinite(price)
+            or timestamp <= 0
+            or price <= 0
+        ):
+            return
+        global_value.first_market_tick_received = True
         if asset not in self._stream_buffers:
             self._stream_buffers[asset] = deque(maxlen=STREAM_BUFFER_SIZE)
         ticks = self._stream_buffers[asset]

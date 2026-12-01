@@ -17,6 +17,8 @@ Paste the complete `42["auth", {...}]` Socket.IO event captured from browser Web
 The session secret is used only in the Chaquopy process for the current connection; the input is cleared when submitted. It is not written to SharedPreferences or application logs. WebSocket TLS certificate verification remains enabled.
 
 The app requires server authorization confirmation, WebSocket connectivity, time synchronization, and received market data before marking the connection as connected.
+Chaquopy 16 starts once from the registered `Application` class. WebSocket handshake, subscriptions, and candle-history requests are dispatched to the connection's single I/O loop.
+The native Jetpack Compose interface has Главная, Аналитика, История, and Настройки sections. Pocket Option diagnostics are available from Настройки and the Logcat tag `TradeMatrixDiag`; they report application startup, Python and module imports, API/WebSocket state, server authorization, and first/fresh market ticks without auth packet values.
 
 ## Manual fallback
 
@@ -50,4 +52,10 @@ Open the repository in Android Studio with JDK 17 and Android SDK 35.
 ```bash
 ./gradlew :app:testDebugUnitTest
 ./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
+./gradlew :app:connectedDebugAndroidTest
+python -m unittest discover -s app/src/test/python -v
 ```
+
+The Android instrumentation smoke test exercises the Kotlin bridge in Android's Python runtime; it requires a connected device or emulator. Live Pocket Option authorization and market-data behavior require a valid user session and are not covered by local tests.
+The current release build configuration uses the Android debug signing key; configure the organization's protected release keystore before distributing a production APK.

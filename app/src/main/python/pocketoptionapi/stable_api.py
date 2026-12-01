@@ -64,8 +64,6 @@ class PocketOption:
         """
         global_value.SSID = ssid
         self.api = PocketOptionAPI()
-        # Set in :meth:`_run_websocket_thread` for cross-thread close (e.g. backend disconnect).
-        self._io_loop: Optional[asyncio.AbstractEventLoop] = None
 
         self._check_win_queue = Queue()
         self._check_win_thread = threading.Thread(target=self._check_win_worker, daemon=True)
@@ -86,6 +84,7 @@ class PocketOption:
             connection error (see ``global_value.websocket_error_reason``).
         """
         try:
+            self.api.websocket_client._shutdown_requested = False
             self.websocket_thread = threading.Thread(
                 target=self._run_websocket_thread, daemon=True
             )
@@ -101,8 +100,8 @@ class PocketOption:
 
             return False, "Connection timeout"
         except Exception as e:
-            logger.error(f"Connection error: {e}")
-            return False, str(e)
+            logger.error("Connection error (%s)", type(e).__name__)
+            return False, f"Connection error ({type(e).__name__})"
 
     def disconnect_websocket(self, timeout: float = 12.0) -> bool:
         """Close the active WebSocket from another thread (shared I/O loop).
@@ -112,46 +111,50 @@ class PocketOption:
         Returns:
             True if a close was scheduled on a running loop, False otherwise.
         """
-        loop = getattr(self, "_io_loop", None)
+        loop = getattr(self.api, "_io_loop", None)
+        thread = getattr(self, "websocket_thread", None)
         self.api.websocket_client._shutdown_requested = True
         if loop is None or not loop.is_running():
-            return False
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=min(timeout, 2.0))
+            return thread is None or not thread.is_alive()
 
         async def _close_ws() -> None:
-            try:
-                wc = self.api.websocket
-                if wc.websocket is not None:
-                    await wc.websocket.close()
-            except Exception as exc:
-                logger.debug("disconnect_websocket: %s", exc)
+            wc = self.api.websocket
+            if wc.websocket is not None:
+                await wc.websocket.close()
 
-        fut = asyncio.run_coroutine_threadsafe(_close_ws(), loop)
         try:
-            fut.result(timeout=timeout)
+            self.api._run_on_io_loop(_close_ws(), timeout=timeout)
         except Exception as exc:
             logger.debug("disconnect_websocket result: %s", exc)
+            return False
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+            return not thread.is_alive()
         return True
 
     def _run_websocket_thread(self):
-        loop = asyncio.new_event_loop()
-        self._io_loop = loop
         try:
-            asyncio.set_event_loop(loop)
-
             global_value.websocket_is_connected = False
             global_value.check_websocket_if_error = False
             global_value.websocket_error_reason = None
             global_value.ssl_Mutual_exclusion = False
             global_value.ssl_Mutual_exclusion_write = False
 
-            loop.run_until_complete(self.api.websocket.connect())
+            self.api.run_websocket_loop()
         except Exception as e:
             logger.error("WebSocket thread stopped (%s)", type(e).__name__)
             global_value.check_websocket_if_error = True
             global_value.websocket_error_reason = "WebSocket connection stopped"
         finally:
             global_value.websocket_is_connected = False
-            loop.close()
+            if (
+                not self.api.websocket_client._shutdown_requested
+                and not global_value.check_websocket_if_error
+            ):
+                global_value.check_websocket_if_error = True
+                global_value.websocket_error_reason = "WebSocket connection stopped"
 
     @staticmethod
     def check_connect() -> bool:
@@ -259,8 +262,7 @@ class PocketOption:
         ):
             return True
         try:
-            self.api.change_symbol(market[0], market[1])
-            self.api.send_subfor(market[0])
+            self.api.subscribe_market(market[0], market[1])
             self.api.current_asset = market[0]
             self.api.current_period = market[1]
             self.api.websocket_client._subscribed_market = market

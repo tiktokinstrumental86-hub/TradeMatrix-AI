@@ -103,6 +103,10 @@ class TimeSynchronizer:
         """
         return self.get_synced_time() + self._stream_tz_offset
 
+    def normalize_timestamp(self, timestamp) -> float:
+        """Convert a server-native market timestamp to the synchronized UTC epoch."""
+        return float(timestamp) - self._stream_tz_offset
+
     def get_synced_datetime(self) -> datetime:
         """Returns the current UTC server time as a timezone-aware local datetime."""
         try:
