@@ -19,7 +19,7 @@ import logging
 import operator
 from collections import defaultdict, deque
 from datetime import datetime
-from typing import Optional, Dict, List, Union, Tuple, Callable
+from typing import Any, Optional, Dict, List, Union, Tuple, Callable
 from tzlocal import get_localzone
 from queue import Queue
 

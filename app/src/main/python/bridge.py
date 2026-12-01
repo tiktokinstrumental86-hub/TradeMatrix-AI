@@ -252,6 +252,136 @@ def _extract_auth_object(raw):
     return payload, None
 
 
+def _find_json_array_end(text, start):
+    stack = []
+    quote = None
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char in "[{":
+            stack.append("]" if char == "[" else "}")
+        elif char in "]}":
+            if not stack or stack.pop() != char:
+                return None
+            if not stack:
+                return index + 1
+    return None
+
+
+def _iter_imported_auth_payloads(value, depth=0):
+    if depth > 64:
+        return
+    if isinstance(value, str):
+        frame_count = 0
+        for match in re.finditer(r"""42\s*(?=\[\s*["']auth["']\s*,)""", value):
+            start = value.find("[", match.start(), match.end() + 1)
+            end = _find_json_array_end(value, start)
+            if end is None:
+                continue
+            payload, error = _extract_auth_object(value[match.start():end])
+            if payload is not None:
+                yield payload
+            frame_count += 1
+            if frame_count >= 1000:
+                break
+
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                nested = json.loads(stripped)
+            except (TypeError, ValueError):
+                return
+            yield from _iter_imported_auth_payloads(nested, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_imported_auth_payloads(item, depth + 1)
+    elif isinstance(value, dict):
+        if value.get("event") == "auth" and isinstance(value.get("data"), dict):
+            yield value["data"]
+        for item in value.values():
+            yield from _iter_imported_auth_payloads(item, depth + 1)
+
+
+def extract_imported_auth(content):
+    """Extract a current Demo auth frame from explicitly shared HAR/text."""
+    if not isinstance(content, str) or not content.strip():
+        return _json({"ok": False, "error": "Переданный файл или текст пуст"})
+    if len(content) > 25 * 1024 * 1024:
+        return _json({"ok": False, "error": "Файл слишком большой для импорта (лимит 25 МБ)"})
+
+    try:
+        root = json.loads(content)
+    except (TypeError, ValueError):
+        root = content
+
+    candidates = list(_iter_imported_auth_payloads(root))
+    if not candidates and root is not content:
+        candidates = list(_iter_imported_auth_payloads(content))
+    if not candidates:
+        return _json({
+            "ok": False,
+            "error": 'В переданных данных не найден полный Socket.IO AUTH-пакет "42"',
+        })
+
+    last_error = "AUTH-пакет не содержит необходимых Demo-параметров"
+    for payload in reversed(candidates):
+        session = payload.get("sessionToken") or payload.get("session")
+        uid = payload.get("uid")
+        platform = payload.get("platform")
+        if not isinstance(session, str) or not session.strip() or session.strip() in ("...", "…", "<...>"):
+            last_error = "В AUTH-пакете отсутствует корректный session"
+            continue
+        if isinstance(uid, bool) or not isinstance(uid, (str, int)) or not str(uid).strip():
+            last_error = "В AUTH-пакете отсутствует корректный uid"
+            continue
+        if str(uid).strip() in ("...", "…", "<...>"):
+            last_error = "В AUTH-пакете отсутствует корректный uid"
+            continue
+        if isinstance(platform, bool) or not (
+            isinstance(platform, int)
+            or isinstance(platform, str) and platform.strip().isdigit()
+        ):
+            last_error = "В AUTH-пакете отсутствует корректный platform"
+            continue
+
+        demo_value = payload.get("isDemo")
+        if isinstance(demo_value, bool):
+            is_demo = demo_value
+        elif isinstance(demo_value, (int, float)):
+            is_demo = demo_value == 1
+        elif isinstance(demo_value, str) and demo_value.strip():
+            is_demo = demo_value.strip().lower() in ("1", "true", "demo", "yes")
+        else:
+            current_url = str(payload.get("currentUrl") or "").lower()
+            is_demo = "/demo" in current_url or "demo-" in current_url
+        if not is_demo:
+            last_error = "Импорт отклонён: AUTH-пакет не подтверждает Demo-режим"
+            continue
+
+        normalized = dict(payload)
+        normalized["session"] = session
+        normalized["uid"] = uid
+        normalized["isDemo"] = 1
+        normalized["platform"] = int(platform)
+        packet = "42" + json.dumps(
+            ["auth", normalized],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return _json({"ok": True, "auth_packet": packet})
+
+    return _json({"ok": False, "error": last_error})
+
+
 def _disconnect_api():
     global _api
     if _api is not None:

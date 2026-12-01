@@ -100,6 +100,7 @@ fun TradeMatrixApp(
     onExpirationSelected: (Int) -> Unit,
     onConnectPocket: () -> Unit,
     onOpenPocket: () -> Unit,
+    onImportPocketAuth: () -> Unit,
     onRequestSignal: () -> Unit,
     onStrategyChanged: (String, Boolean) -> Unit,
 ) {
@@ -196,6 +197,7 @@ fun TradeMatrixApp(
                             onAuthInputChange = onAuthInputChange,
                             onConnectPocket = onConnectPocket,
                             onOpenPocket = onOpenPocket,
+                            onImportPocketAuth = onImportPocketAuth,
                             onStrategyChanged = onStrategyChanged,
                         )
                     }
@@ -613,6 +615,7 @@ private fun SettingsScreen(
     onAuthInputChange: (String) -> Unit,
     onConnectPocket: () -> Unit,
     onOpenPocket: () -> Unit,
+    onImportPocketAuth: () -> Unit,
     onStrategyChanged: (String, Boolean) -> Unit,
 ) {
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -624,7 +627,7 @@ private fun SettingsScreen(
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SectionTitle("Подключение", "Pocket Option · ручной режим")
+        SectionTitle("Подключение", "Dev Browser · экспорт HAR / AUTH")
         CardPanel {
             StatusLine(
                 "Авторизация",
@@ -663,10 +666,20 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = PanelRaised, contentColor = TextPrimary),
             ) {
-                Text("ОТКРЫТЬ POCKET OPTION")
+                Text("ОТКРЫТЬ DEV BROWSER")
+            }
+            Button(
+                onClick = onImportPocketAuth,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = PanelRaised, contentColor = TextPrimary),
+            ) {
+                Text("ИМПОРТИРОВАТЬ HAR / AUTH")
             }
             Text(
-                "Войдите в DEMO, затем вставьте полный пакет AUTH. Секрет не сохраняется.",
+                "В Dev Browser войдите в DEMO и передайте экспорт HAR / AUTH через «Поделиться» " +
+                    "или выберите сохранённый файл. Если экспорт недоступен, используйте ручное поле ниже. " +
+                    "Секрет не сохраняется.",
                 color = TextMuted,
                 fontSize = 10.sp,
                 lineHeight = 14.sp,

@@ -108,6 +108,69 @@ class BridgeAuthParserTest(unittest.TestCase):
         self.assertEqual(parsed["lang"], "ru")
         self.assertEqual(parsed["custom"], {"enabled": True, "label": 'say "hello"'})
 
+    def test_imports_latest_demo_auth_frame_from_har_websocket_messages(self):
+        packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123456,'
+            '"isDemo":1,"platform":9}]'
+        )
+        har = {
+            "log": {
+                "entries": [
+                    {
+                        "_webSocketMessages": [
+                            {"type": "send", "data": '42["hello"]'},
+                            {"type": "send", "data": packet},
+                        ]
+                    }
+                ]
+            }
+        }
+
+        result = json.loads(self.bridge.extract_imported_auth(json.dumps(har)))
+
+        self.assertTrue(result["ok"])
+        parsed_packet = json.loads(result["auth_packet"][2:])
+        self.assertEqual(parsed_packet[0], "auth")
+        self.assertEqual(parsed_packet[1]["session"], "masked-session-token")
+        self.assertEqual(parsed_packet[1]["uid"], 123456)
+        self.assertEqual(parsed_packet[1]["isDemo"], 1)
+        self.assertEqual(parsed_packet[1]["platform"], 9)
+
+    def test_import_rejects_real_auth_and_missing_platform(self):
+        real_packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123456,'
+            '"isDemo":0,"platform":9}]'
+        )
+        missing_platform = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123456,'
+            '"isDemo":1}]'
+        )
+
+        real_result = json.loads(self.bridge.extract_imported_auth(real_packet))
+        missing_platform_result = json.loads(
+            self.bridge.extract_imported_auth(missing_platform)
+        )
+
+        self.assertFalse(real_result["ok"])
+        self.assertIn("Demo", real_result["error"])
+        self.assertFalse(missing_platform_result["ok"])
+        self.assertIn("platform", missing_platform_result["error"])
+        self.assertNotIn("masked-session-token", json.dumps(real_result))
+
+    def test_import_accepts_demo_url_when_is_demo_field_is_absent(self):
+        packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123456,'
+            '"platform":9,"currentUrl":"cabinet/demo-quick-high-low"}]'
+        )
+
+        result = json.loads(self.bridge.extract_imported_auth(packet))
+        payload, error = self.bridge._extract_auth_object(result["auth_packet"])
+
+        self.assertTrue(result["ok"])
+        self.assertIsNone(error)
+        self.assertEqual(payload["isDemo"], 1)
+        self.assertEqual(payload["platform"], 9)
+
     def test_invalid_json_is_rejected(self):
         payload, error = self.bridge._extract_auth_object(
             '42["auth",{"sessionToken":"masked-session-token","uid":123}'

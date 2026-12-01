@@ -10,14 +10,16 @@ If Pocket Option is disconnected or data is stale, missing, or unavailable, the 
 
 ## Connection
 
-The app provides a browser button for opening Pocket Option and a manual auth-packet field.
+The app's **Open Dev Browser** button targets the selected Android package `com.urals.devbrowser.app` and requests Pocket Option in that app; it does not fall back to another browser. If that version cannot handle URL intents, the app opens its launcher instead. The connection screen can receive a user-shared HAR/AUTH file or open one using Android's file picker. It also retains the manual auth-packet field.
 
-Paste the complete `42["auth", {...}]` Socket.IO event captured from browser WebSocket frames. A copied JSON auth object or the recognizable `0: "auth"` / `1: { ... }` DevTools tree is also accepted. The app recognizes `sessionToken` or `session`, `uid`, and preserves additional fields without depending on JSON field order. Incomplete values and truncated packets are rejected. It does not ask for or store the password.
+For an imported HAR or WebSocket-message export, the app searches for Socket.IO `42["auth", {...}]` frames, checks the session, uid, platform, and Demo mode, then passes the packet to the Python client. It also accepts a shared plain AUTH packet. The DevBrowser listing describes request inspection but does not document HAR/WebSocket-frame export or Share; therefore export must be available in the installed app for this path to work. Trade Matrix AI cannot read DevBrowser's private session or live traffic directly. If it cannot export/share the data, use the manual AUTH field as a fallback.
 
-The session secret is used only in the Chaquopy process for the current connection; the input is cleared when submitted. It is not written to SharedPreferences or application logs. WebSocket TLS certificate verification remains enabled.
+Imported AUTH is used only in memory for the current connection. The app does not ask for or store the password, and rejects an imported packet that does not confirm Demo mode. A connection is considered successful only after server authorization and actual market data have been confirmed.
+
+The session secret is used only in the Chaquopy process for the current connection; the manual input is cleared when submitted. It is not written to SharedPreferences or application logs. WebSocket TLS certificate verification remains enabled.
 
 The app requires server authorization confirmation, WebSocket connectivity, time synchronization, and received market data before marking the connection as connected.
-Chaquopy 16 starts once from the registered `Application` class. WebSocket handshake, subscriptions, and candle-history requests are dispatched to the connection's single I/O loop.
+Chaquopy 16 starts once from the registered `Application` class. Import failures report the module, Java/Python exception details, and error text; diagnostic output redacts auth/session/token values. WebSocket handshake, subscriptions, and candle-history requests are dispatched to the connection's single I/O loop.
 The native Jetpack Compose interface has Главная, Аналитика, История, and Настройки sections. Pocket Option diagnostics are available from Настройки and the Logcat tag `TradeMatrixDiag`; they report application startup, Python and module imports, API/WebSocket state, server authorization, and first/fresh market ticks without auth packet values.
 
 ## Manual fallback

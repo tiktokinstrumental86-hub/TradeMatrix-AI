@@ -27,11 +27,11 @@ class TradeMatrixApplication : Application() {
                 report("Python runtime", "ЗАПУЩЕН")
                 verifyPythonImports()
             } catch (error: Exception) {
-                startupFailure = "Не удалось запустить Python runtime (${error.javaClass.simpleName})"
-                report("Python runtime", "ОШИБКА: ${error.javaClass.simpleName}")
+                startupFailure = "Python runtime: ${describeDiagnosticError(error)}"
+                report("Python runtime", "ОШИБКА: ${describeDiagnosticError(error)}")
             } catch (error: LinkageError) {
-                startupFailure = "Не удалось загрузить Python runtime (${error.javaClass.simpleName})"
-                report("Python runtime", "ОШИБКА: ${error.javaClass.simpleName}")
+                startupFailure = "Python runtime: ${describeDiagnosticError(error)}"
+                report("Python runtime", "ОШИБКА: ${describeDiagnosticError(error)}")
             }
         }
     }
@@ -47,19 +47,28 @@ class TradeMatrixApplication : Application() {
             val python = Python.getInstance()
             python.getModule("bridge")
             report("bridge.py", "ИМПОРТИРОВАН")
+            startupFailure = null
         } catch (error: Exception) {
-            report("bridge.py", "ОШИБКА ИМПОРТА: ${error.javaClass.simpleName}")
+            val details = "bridge.py: ${describeDiagnosticError(error)}"
+            startupFailure = details
+            report("bridge.py", "ОШИБКА ИМПОРТА: ${describeDiagnosticError(error)}")
         } catch (error: LinkageError) {
-            report("bridge.py", "ОШИБКА ЗАГРУЗКИ: ${error.javaClass.simpleName}")
+            val details = "bridge.py: ${describeDiagnosticError(error)}"
+            startupFailure = details
+            report("bridge.py", "ОШИБКА ЗАГРУЗКИ: ${describeDiagnosticError(error)}")
         }
 
         try {
             Python.getInstance().getModule("pocketoptionapi.stable_api")
             report("Pocket Option API", "ДОСТУПЕН")
         } catch (error: Exception) {
-            report("Pocket Option API", "ОШИБКА ИМПОРТА: ${error.javaClass.simpleName}")
+            val details = "pocketoptionapi.stable_api: ${describeDiagnosticError(error)}"
+            if (startupFailure == null) startupFailure = details
+            report("Pocket Option API", "ОШИБКА ИМПОРТА: ${describeDiagnosticError(error)}")
         } catch (error: LinkageError) {
-            report("Pocket Option API", "ОШИБКА ЗАГРУЗКИ: ${error.javaClass.simpleName}")
+            val details = "pocketoptionapi.stable_api: ${describeDiagnosticError(error)}"
+            if (startupFailure == null) startupFailure = details
+            report("Pocket Option API", "ОШИБКА ЗАГРУЗКИ: ${describeDiagnosticError(error)}")
         }
     }
 
@@ -81,6 +90,16 @@ class TradeMatrixApplication : Application() {
 
         fun pythonStartupFailure(): String? = startupFailure
 
+        internal fun describeDiagnosticError(error: Throwable): String {
+            val safeMessage = error.message.orEmpty()
+                .replace(SENSITIVE_FIELD) { "${it.groupValues[1]}=[REDACTED]" }
+                .replace(Regex("""(?i)42\s*\[\s*["']auth["'].*"""), "[REDACTED AUTH PACKET]")
+                .replace(Regex("[\\r\\n\\t]+"), " ")
+                .take(MAX_DIAGNOSTIC_LENGTH)
+                .ifBlank { "no error text" }
+            return "${error.javaClass.simpleName}: $safeMessage"
+        }
+
         fun diagnosticReport(): String = synchronized(PYTHON_START_LOCK) {
             listOf(
                 "Android Application" to "НЕ ЗАПУЩЕНА",
@@ -91,5 +110,10 @@ class TradeMatrixApplication : Application() {
                 "$stage: ${diagnostics[stage] ?: default}"
             }
         }
+
+        private const val MAX_DIAGNOSTIC_LENGTH = 1500
+        private val SENSITIVE_FIELD = Regex(
+            """(?i)\b(sessionToken|session|token|password|ssid|authorization|auth|uid|account[_-]?id|cookie)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^,;\s}\]]+)"""
+        )
     }
 }

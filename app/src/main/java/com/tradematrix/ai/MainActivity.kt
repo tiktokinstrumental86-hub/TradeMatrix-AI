@@ -8,6 +8,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -17,6 +18,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -27,7 +30,13 @@ class MainActivity : ComponentActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val connectionProgressExecutor = Executors.newSingleThreadExecutor()
     private val quoteExecutor = Executors.newSingleThreadExecutor()
+    private val importExecutor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
+    private val importFilePicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        uri?.let(::importSharedUri)
+    }
 
     private var selectedPairIndex by mutableIntStateOf(0)
     private var selectedExpirationIndex by mutableIntStateOf(0)
@@ -215,21 +224,22 @@ class MainActivity : ComponentActivity() {
                     onPairSelected = ::selectPair,
                     onExpirationSelected = ::selectExpiration,
                     onConnectPocket = ::verifyPocketAccount,
-                    onOpenPocket = {
-                        startActivity(
-                            Intent(
-                                Intent.ACTION_VIEW,
-                                Uri.parse("https://pocketoption.com/en/cabinet/demo-quick-high-low"),
-                            ),
-                        )
-                    },
+                    onOpenPocket = ::openDevBrowser,
+                    onImportPocketAuth = { importFilePicker.launch(arrayOf("*/*")) },
                     onRequestSignal = ::requestPocketSignal,
                     onStrategyChanged = ::updateStrategy,
             )
         }
 
+        handleIncomingIntent(intent)
         handler.post(diagnosticsRunnable)
         handler.postDelayed(refreshRunnable, 1_000)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
@@ -247,6 +257,7 @@ class MainActivity : ComponentActivity() {
         }
         connectionProgressExecutor.shutdownNow()
         quoteExecutor.shutdownNow()
+        importExecutor.shutdownNow()
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -288,6 +299,10 @@ class MainActivity : ComponentActivity() {
             connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nВставьте полный пакет авторизации."
             return
         }
+        connectPocketAccount(ssid, "Ручной AUTH")
+    }
+
+    private fun connectPocketAccount(ssid: String, source: String) {
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
         pocketAccountConfirmed = false
         pocketWebSocketRunning = false
@@ -296,7 +311,7 @@ class MainActivity : ComponentActivity() {
         pocketMarketDataFresh = false
         pocketAccountId = null
         connectionAttemptActive = true
-        connectionStatusText = "Состояние: Проверка авторизации JSON"
+        connectionStatusText = "Состояние: Проверка $source"
         handler.removeCallbacks(connectionPhasePoll)
         handler.postDelayed(connectionPhasePoll, 250)
         executor.execute {
@@ -332,6 +347,124 @@ class MainActivity : ComponentActivity() {
                         "$code\n" +
                         result.optString("error", "PocketOptionApi did not confirm the session")
                 }
+            }
+        }
+    }
+
+    private fun openDevBrowser() {
+        val url = Uri.parse("https://pocketoption.com/en/cabinet/demo-quick-high-low")
+        val browserIntent = Intent(Intent.ACTION_VIEW, url)
+            .setPackage(DEV_BROWSER_PACKAGE)
+        try {
+            startActivity(browserIntent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            val launchIntent = packageManager.getLaunchIntentForPackage(DEV_BROWSER_PACKAGE)
+            if (launchIntent != null) {
+                startActivity(launchIntent)
+                Toast.makeText(
+                    this,
+                    "Dev Browser открыт. Перейдите в Pocket Option и выберите DEMO.",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Dev Browser не установлен. Установите приложение DevBrowser (Urals).",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming?.action != Intent.ACTION_SEND) return
+
+        @Suppress("DEPRECATION")
+        val streamUri = incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            ?: incoming.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        if (streamUri != null) {
+            importSharedUri(streamUri)
+            return
+        }
+
+        val sharedText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        if (!sharedText.isNullOrBlank()) {
+            importSharedContent(sharedText)
+        } else {
+            Toast.makeText(this, "В переданных данных нет HAR-файла или AUTH-текста.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun importSharedUri(uri: Uri) {
+        connectionStatusText = "Состояние: чтение переданного HAR / AUTH"
+        importExecutor.execute {
+            val content = try {
+                contentResolver.openInputStream(uri)?.use(::readImportedText)
+                    ?: throw IllegalStateException("Не удалось открыть переданный файл")
+            } catch (error: Exception) {
+                handler.post {
+                    connectionStatusText =
+                        "Состояние: ошибка импорта\nНе удалось прочитать HAR / AUTH (${error.javaClass.simpleName})"
+                }
+                return@execute
+            }
+            importSharedContent(content)
+        }
+    }
+
+    private fun readImportedText(input: java.io.InputStream): String {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (output.size() + count > MAX_IMPORTED_CONTENT_BYTES) {
+                throw IllegalArgumentException("Файл превышает лимит импорта 25 МБ")
+            }
+            output.write(buffer, 0, count)
+        }
+        return output.toByteArray().toString(StandardCharsets.UTF_8)
+    }
+
+    private fun importSharedContent(content: String) {
+        if (content.isBlank()) {
+            handler.post {
+                connectionStatusText = "Состояние: ошибка импорта\nПереданный HAR / AUTH пуст."
+            }
+            return
+        }
+        if (content.length > MAX_IMPORTED_CONTENT_BYTES) {
+            handler.post {
+                connectionStatusText = "Состояние: ошибка импорта\nФайл превышает лимит импорта 25 МБ."
+            }
+            return
+        }
+
+        handler.post {
+            connectionStatusText = "Состояние: поиск Demo AUTH в переданных данных"
+        }
+        importExecutor.execute {
+            val result = try {
+                PocketPythonBridge.extractImportedAuth(content)
+            } catch (error: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Не удалось разобрать HAR / AUTH (${error.javaClass.simpleName})")
+                }
+            }
+            handler.post {
+                if (!result.optBoolean("ok", false)) {
+                    connectionStatusText =
+                        "Состояние: ошибка импорта\n${result.optString("error", "Не удалось извлечь Demo AUTH")}"
+                    return@post
+                }
+                val packet = result.optString("auth_packet")
+                if (packet.isBlank()) {
+                    connectionStatusText = "Состояние: ошибка импорта\nИмпорт не вернул AUTH-пакет."
+                    return@post
+                }
+                authInput = ""
+                connectPocketAccount(packet, "Demo AUTH из экспорта; проверка сервера")
             }
         }
     }
@@ -771,5 +904,10 @@ class MainActivity : ComponentActivity() {
     private fun addHistory(item: SignalHistoryItem) {
         SignalHistoryStore.add(prefs, item)
         historyItems = SignalHistoryStore.load(prefs)
+    }
+
+    companion object {
+        private const val DEV_BROWSER_PACKAGE = "com.urals.devbrowser.app"
+        private const val MAX_IMPORTED_CONTENT_BYTES = 25 * 1024 * 1024
     }
 }

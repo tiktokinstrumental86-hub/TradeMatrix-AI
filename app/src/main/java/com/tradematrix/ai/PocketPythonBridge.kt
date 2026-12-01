@@ -17,13 +17,19 @@ object PocketPythonBridge {
 
         val python = try {
             Python.getInstance()
-        } catch (_: Exception) {
-            throw BridgeFailure("PYTHON_STARTUP_ERROR", "Не удалось получить запущенный Python runtime")
+        } catch (error: Exception) {
+            throw BridgeFailure(
+                "PYTHON_STARTUP_ERROR",
+                "Python runtime: ${TradeMatrixApplication.describeDiagnosticError(error)}",
+            )
         }
         return try {
             python.getModule("bridge")
-        } catch (_: Exception) {
-            throw BridgeFailure("PYTHON_IMPORT_ERROR", "Не удалось импортировать bridge.py и PocketOption API")
+        } catch (error: Exception) {
+            throw BridgeFailure(
+                "PYTHON_IMPORT_ERROR",
+                "bridge.py: ${TradeMatrixApplication.describeDiagnosticError(error)}",
+            )
         }
     }
 
@@ -55,6 +61,9 @@ object PocketPythonBridge {
         }
         return invoke("connect", ssid)
     }
+
+    fun extractImportedAuth(content: String): JSONObject =
+        invoke("extract_imported_auth", content)
 
     fun connectionPhase(): String {
         val result = invoke("connection_phase")
