@@ -682,7 +682,7 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = PanelRaised, contentColor = TextPrimary),
             ) {
-                Text("ПОДКЛЮЧИТЬ БРАУЗЕР")
+                Text("ПОДКЛЮЧИТЬ POCKET OPTION")
             }
             Button(
                 onClick = onImportPocketAuth,
@@ -693,11 +693,10 @@ private fun SettingsScreen(
                 Text("ИМПОРТИРОВАТЬ HAR / AUTH")
             }
             Text(
-                "Дождитесь загрузки Pocket Option. DevTools можно открыть только в Dev Browser: нажмите кнопку " +
-                    "с двумя стрелками, затем выберите Network и найдите WebSocket, если он отображается. " +
-                    "Если установленная версия поддерживает экспорт и передачу HAR / AUTH, отправьте файл сюда — " +
-                    "Trade Matrix AI автоматически найдёт Demo AUTH и проверит сервер. " +
-                    "Иначе используйте импорт файла или ручной AUTH.",
+                "Кнопка открывает pocketoption.com в Devel Browser. После загрузки откройте Web Inspector, " +
+                    "Network и экспорт HAR (загрузка/поделиться). Передайте HAR в Trade Matrix AI: приложение " +
+                    "ищет Socket.IO AUTH именно в WebSocket frames, проверяет Demo и отправляет его существующему " +
+                    "клиенту. Само переключение панели и экспорт требуют действия в браузере.",
                 color = TextMuted,
                 fontSize = 10.sp,
                 lineHeight = 14.sp,

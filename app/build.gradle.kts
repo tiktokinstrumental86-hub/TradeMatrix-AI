@@ -13,8 +13,8 @@ android {
         applicationId = "com.tradematrix.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.6.4"
+        versionCode = 16
+        versionName = "1.6.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")

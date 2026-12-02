@@ -136,6 +136,45 @@ class BridgeAuthParserTest(unittest.TestCase):
         self.assertEqual(parsed_packet[1]["isDemo"], 1)
         self.assertEqual(parsed_packet[1]["platform"], 9)
 
+    def test_http_authorization_header_is_not_accepted_as_socket_auth(self):
+        bearer = "bearer-secret-not-a-socket-auth"
+        har = {
+            "log": {
+                "entries": [
+                    {
+                        "request": {
+                            "url": "https://pocketoption.com/api/profile",
+                            "headers": [
+                                {"name": "Authorization", "value": f"Bearer {bearer}"}
+                            ],
+                        }
+                    }
+                ]
+            }
+        }
+
+        result = json.loads(self.bridge.extract_imported_auth(json.dumps(har)))
+
+        self.assertFalse(result["ok"])
+        self.assertIn("Socket.IO AUTH", result["error"])
+        self.assertNotIn(bearer, json.dumps(result))
+
+    def test_websocket_auth_frame_without_required_demo_fields_is_rejected(self):
+        frame = '42["auth",{"sessionToken":"masked-session-token","uid":123456}]'
+        har = {
+            "log": {
+                "entries": [
+                    {"_webSocketMessages": [{"type": "send", "data": frame}]}
+                ]
+            }
+        }
+
+        result = json.loads(self.bridge.extract_imported_auth(json.dumps(har)))
+
+        self.assertFalse(result["ok"])
+        self.assertIn("platform", result["error"])
+        self.assertNotIn("masked-session-token", json.dumps(result))
+
     def test_import_rejects_real_auth_and_missing_platform(self):
         real_packet = (
             '42["auth",{"sessionToken":"masked-session-token","uid":123456,'

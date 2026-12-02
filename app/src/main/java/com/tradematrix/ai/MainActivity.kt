@@ -409,7 +409,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val url = Uri.parse("https://pocketoption.com/en/cabinet/demo-quick-high-low")
+        val url = Uri.parse("https://pocketoption.com/")
         val browserIntent = Intent(Intent.ACTION_VIEW, url)
             .setPackage(DEV_BROWSER_PACKAGE)
         if (browserIntent.resolveActivity(packageManager) == null) {
@@ -1041,7 +1041,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val DEV_BROWSER_PACKAGE = "com.urals.devbrowser.app"
+        private const val DEV_BROWSER_PACKAGE = "ooo.alienz.devinspector"
         private const val MAX_IMPORTED_CONTENT_BYTES = 25 * 1024 * 1024
     }
 }
