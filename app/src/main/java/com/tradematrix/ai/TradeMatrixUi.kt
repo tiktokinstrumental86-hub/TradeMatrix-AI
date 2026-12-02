@@ -81,6 +81,9 @@ fun TradeMatrixApp(
     selectedPair: Int,
     selectedExpiration: Int,
     connectionStatus: String,
+    devBrowserStatus: String,
+    pocketPageStatus: String,
+    authTransferStatus: String,
     accountType: String,
     authorizationConfirmed: Boolean,
     websocketConnected: Boolean,
@@ -184,6 +187,9 @@ fun TradeMatrixApp(
                         TradeTab.HISTORY -> HistoryScreen(history)
                         TradeTab.SETTINGS -> SettingsScreen(
                             connectionStatus = connectionStatus,
+                            devBrowserStatus = devBrowserStatus,
+                            pocketPageStatus = pocketPageStatus,
+                            authTransferStatus = authTransferStatus,
                             accountType = accountType,
                             authorizationConfirmed = authorizationConfirmed,
                             websocketConnected = websocketConnected,
@@ -602,6 +608,9 @@ private fun HistoryScreen(history: List<SignalHistoryItem>) {
 @Composable
 private fun SettingsScreen(
     connectionStatus: String,
+    devBrowserStatus: String,
+    pocketPageStatus: String,
+    authTransferStatus: String,
     accountType: String,
     authorizationConfirmed: Boolean,
     websocketConnected: Boolean,
@@ -627,8 +636,15 @@ private fun SettingsScreen(
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SectionTitle("Подключение", "Dev Browser · экспорт HAR / AUTH")
+        SectionTitle("Подключение", "Dev Browser · импорт HAR / AUTH")
         CardPanel {
+            StatusLine("Dev Browser", devBrowserStatus, devBrowserStatus == "Найден")
+            StatusLine("Pocket Option", pocketPageStatus, pocketPageStatus == "Возврат выполнен")
+            StatusLine(
+                "AUTH",
+                authTransferStatus,
+                authTransferStatus == "Подтверждён сервером",
+            )
             StatusLine(
                 "Авторизация",
                 when {
@@ -666,7 +682,7 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = PanelRaised, contentColor = TextPrimary),
             ) {
-                Text("ОТКРЫТЬ DEV BROWSER")
+                Text("ПОДКЛЮЧИТЬ БРАУЗЕР")
             }
             Button(
                 onClick = onImportPocketAuth,
@@ -677,9 +693,9 @@ private fun SettingsScreen(
                 Text("ИМПОРТИРОВАТЬ HAR / AUTH")
             }
             Text(
-                "В Dev Browser войдите в DEMO и передайте экспорт HAR / AUTH через «Поделиться» " +
-                    "или выберите сохранённый файл. Если экспорт недоступен, используйте ручное поле ниже. " +
-                    "Секрет не сохраняется.",
+                "Откроется только Dev Browser с сайтом Pocket Option. После входа экспортируйте HAR / AUTH " +
+                    "через поддерживаемую браузером функцию и передайте файл через «Поделиться» или выберите его. " +
+                    "Страница и сетевой трафик браузера приложению напрямую недоступны.",
                 color = TextMuted,
                 fontSize = 10.sp,
                 lineHeight = 14.sp,

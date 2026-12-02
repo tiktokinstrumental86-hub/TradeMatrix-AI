@@ -41,6 +41,9 @@ class MainActivity : ComponentActivity() {
     private var selectedPairIndex by mutableIntStateOf(0)
     private var selectedExpirationIndex by mutableIntStateOf(0)
     private var authInput by mutableStateOf("")
+    private var devBrowserStatus by mutableStateOf("Проверка")
+    private var pocketPageStatus by mutableStateOf("Не открыта")
+    private var authTransferStatus by mutableStateOf("Ожидается")
     private var connectionStatusText by mutableStateOf(
         "POCKET OPTION: DISCONNECTED\nАвторизация не подтверждена\nWebSocket отключён",
     )
@@ -78,6 +81,7 @@ class MainActivity : ComponentActivity() {
     private var lastDiagnosticsLog = ""
     private var quoteQueryRunning = false
     private var marketGeneration = 0
+    private var browserReturnPending = false
 
     private val pocketLatestPrice: Double?
         get() = pocketSnapshot?.currentPrice
@@ -206,6 +210,9 @@ class MainActivity : ComponentActivity() {
                     selectedPair = selectedPairIndex,
                     selectedExpiration = selectedExpirationIndex,
                     connectionStatus = connectionStatusText,
+                    devBrowserStatus = devBrowserStatus,
+                    pocketPageStatus = pocketPageStatus,
+                    authTransferStatus = authTransferStatus,
                     accountType = pocketAccountType,
                     authorizationConfirmed = pocketAuthorizationConfirmed,
                     websocketConnected = pocketWebSocketRunning,
@@ -218,12 +225,15 @@ class MainActivity : ComponentActivity() {
                     demoDealsStatus = demoDealsStatusText,
                     history = historyItems,
                     authInput = authInput,
-                    onAuthInputChange = { authInput = it },
                     diagnostics = diagnosticsText,
                     strategyFlags = strategyFlags,
                     onPairSelected = ::selectPair,
                     onExpirationSelected = ::selectExpiration,
                     onConnectPocket = ::verifyPocketAccount,
+                    onAuthInputChange = {
+                        authInput = it
+                        authTransferStatus = if (it.isBlank()) "Ожидается" else "Введён вручную"
+                    },
                     onOpenPocket = ::openDevBrowser,
                     onImportPocketAuth = { importFilePicker.launch(arrayOf("*/*")) },
                     onRequestSignal = ::requestPocketSignal,
@@ -232,8 +242,17 @@ class MainActivity : ComponentActivity() {
         }
 
         handleIncomingIntent(intent)
+        refreshDevBrowserStatus()
         handler.post(diagnosticsRunnable)
         handler.postDelayed(refreshRunnable, 1_000)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (browserReturnPending) {
+            browserReturnPending = false
+            pocketPageStatus = "Возврат выполнен; страница во внешнем браузере не подтверждается"
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -296,6 +315,7 @@ class MainActivity : ComponentActivity() {
         val ssid = authInput.trim()
         authInput = ""
         if (ssid.isBlank()) {
+            authTransferStatus = "Ожидается"
             connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nВставьте полный пакет авторизации."
             return
         }
@@ -304,6 +324,7 @@ class MainActivity : ComponentActivity() {
 
     private fun connectPocketAccount(ssid: String, source: String) {
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
+        authTransferStatus = "Проверка"
         pocketAccountConfirmed = false
         pocketWebSocketRunning = false
         pocketAuthorizationConfirmed = false
@@ -328,6 +349,7 @@ class MainActivity : ComponentActivity() {
                 connectionAttemptActive = false
                 handler.removeCallbacks(connectionPhasePoll)
                 if (result.optBoolean("ok", false)) {
+                    authTransferStatus = "Подтверждён сервером"
                     pocketAccountConfirmed = true
                     pocketAuthorizationConfirmed = result.optString("authorization") == "CONFIRMED"
                     pocketAccountId = result.optString("account_id").takeIf { it.isNotBlank() }
@@ -339,6 +361,10 @@ class MainActivity : ComponentActivity() {
                     updatePocketStatus("Авторизация подтверждена сервером; получение рыночных данных")
                     subscribePocketPair()
                 } else {
+                    authTransferStatus = when (result.optString("code")) {
+                        "AUTH_PARSE_ERROR", "AUTH_REJECTED" -> "Недействителен"
+                        else -> "Не подтверждён сервером"
+                    }
                     pocketAccountConfirmed = false
                     pocketAccountId = null
                     pocketState = PocketConnectionState.ERROR
@@ -351,33 +377,77 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshDevBrowserStatus(): Intent? {
+        val applicationInfo = try {
+            packageManager.getApplicationInfo(DEV_BROWSER_PACKAGE, 0)
+        } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+            devBrowserStatus = "Не найден ($DEV_BROWSER_PACKAGE)"
+            return null
+        } catch (error: SecurityException) {
+            devBrowserStatus = "Проверка запрещена: ${error.javaClass.simpleName}"
+            return null
+        }
+
+        if (!applicationInfo.enabled) {
+            devBrowserStatus = "Установлен, но отключён"
+            return null
+        }
+
+        val launchIntent = packageManager.getLaunchIntentForPackage(DEV_BROWSER_PACKAGE)
+        if (launchIntent == null) {
+            devBrowserStatus = "Установлен, но launcher недоступен"
+            return null
+        }
+        devBrowserStatus = "Найден"
+        return launchIntent
+    }
+
     private fun openDevBrowser() {
+        val launchIntent = refreshDevBrowserStatus()
+        if (launchIntent == null) {
+            Toast.makeText(this, "Dev Browser: $devBrowserStatus", Toast.LENGTH_LONG).show()
+            return
+        }
+
         val url = Uri.parse("https://pocketoption.com/en/cabinet/demo-quick-high-low")
         val browserIntent = Intent(Intent.ACTION_VIEW, url)
             .setPackage(DEV_BROWSER_PACKAGE)
+        if (browserIntent.resolveActivity(packageManager) == null) {
+            pocketPageStatus = "Dev Browser не подтвердил обработку ссылки"
+            try {
+                startActivity(launchIntent)
+                browserReturnPending = true
+                Toast.makeText(
+                    this,
+                    "Dev Browser найден и запущен, но ссылка не открыта. Откройте Pocket Option вручную.",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } catch (error: android.content.ActivityNotFoundException) {
+                devBrowserStatus = "Не удалось запустить: ${error.javaClass.simpleName}"
+                Toast.makeText(this, "Dev Browser: $devBrowserStatus", Toast.LENGTH_LONG).show()
+            } catch (error: SecurityException) {
+                devBrowserStatus = "Запуск запрещён: ${error.javaClass.simpleName}"
+                Toast.makeText(this, "Dev Browser: $devBrowserStatus", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+
         try {
             startActivity(browserIntent)
-        } catch (_: android.content.ActivityNotFoundException) {
-            val launchIntent = packageManager.getLaunchIntentForPackage(DEV_BROWSER_PACKAGE)
-            if (launchIntent != null) {
-                startActivity(launchIntent)
-                Toast.makeText(
-                    this,
-                    "Dev Browser открыт. Перейдите в Pocket Option и выберите DEMO.",
-                    Toast.LENGTH_LONG,
-                ).show()
-            } else {
-                Toast.makeText(
-                    this,
-                    "Dev Browser не установлен. Установите приложение DevBrowser (Urals).",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
+            pocketPageStatus = "Открытие передано Dev Browser"
+            browserReturnPending = true
+        } catch (error: android.content.ActivityNotFoundException) {
+            pocketPageStatus = "Не удалось открыть ссылку (${error.javaClass.simpleName})"
+            Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
+        } catch (error: SecurityException) {
+            pocketPageStatus = "Не удалось открыть ссылку (${error.javaClass.simpleName})"
+            Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming?.action != Intent.ACTION_SEND) return
+        authTransferStatus = "Получен файл или текст; поиск AUTH"
 
         @Suppress("DEPRECATION")
         val streamUri = incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
@@ -396,6 +466,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun importSharedUri(uri: Uri) {
+        authTransferStatus = "Чтение файла"
         connectionStatusText = "Состояние: чтение переданного HAR / AUTH"
         importExecutor.execute {
             val content = try {
@@ -403,6 +474,7 @@ class MainActivity : ComponentActivity() {
                     ?: throw IllegalStateException("Не удалось открыть переданный файл")
             } catch (error: Exception) {
                 handler.post {
+                    authTransferStatus = "Импорт недействителен"
                     connectionStatusText =
                         "Состояние: ошибка импорта\nНе удалось прочитать HAR / AUTH (${error.javaClass.simpleName})"
                 }
@@ -429,18 +501,21 @@ class MainActivity : ComponentActivity() {
     private fun importSharedContent(content: String) {
         if (content.isBlank()) {
             handler.post {
+                authTransferStatus = "Импорт недействителен"
                 connectionStatusText = "Состояние: ошибка импорта\nПереданный HAR / AUTH пуст."
             }
             return
         }
         if (content.length > MAX_IMPORTED_CONTENT_BYTES) {
             handler.post {
+                authTransferStatus = "Импорт недействителен"
                 connectionStatusText = "Состояние: ошибка импорта\nФайл превышает лимит импорта 25 МБ."
             }
             return
         }
 
         handler.post {
+            authTransferStatus = "Поиск AUTH"
             connectionStatusText = "Состояние: поиск Demo AUTH в переданных данных"
         }
         importExecutor.execute {
@@ -454,12 +529,14 @@ class MainActivity : ComponentActivity() {
             }
             handler.post {
                 if (!result.optBoolean("ok", false)) {
+                    authTransferStatus = "AUTH не найден или недействителен"
                     connectionStatusText =
                         "Состояние: ошибка импорта\n${result.optString("error", "Не удалось извлечь Demo AUTH")}"
                     return@post
                 }
                 val packet = result.optString("auth_packet")
                 if (packet.isBlank()) {
+                    authTransferStatus = "Импорт недействителен"
                     connectionStatusText = "Состояние: ошибка импорта\nИмпорт не вернул AUTH-пакет."
                     return@post
                 }
