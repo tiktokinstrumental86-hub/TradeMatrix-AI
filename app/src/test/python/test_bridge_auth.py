@@ -211,6 +211,36 @@ class BridgeAuthParserTest(unittest.TestCase):
         self.assertIn("подтвердить DEMO", result["error"])
         self.assertNotIn("masked-session-token", json.dumps(result))
 
+    def test_account_mode_requires_authorization_and_prefers_unambiguous_server_mode(self):
+        bridge = self.bridge
+        previous_mode = bridge.global_value.balance_type
+        client = types.SimpleNamespace(is_demo=True)
+        api = types.SimpleNamespace(
+            api=types.SimpleNamespace(websocket_client=client)
+        )
+        try:
+            bridge.global_value.balance_type = None
+            self.assertEqual(
+                bridge._reported_account_type(api, authorized=False),
+                "UNKNOWN",
+            )
+            self.assertEqual(
+                bridge._reported_account_type(api, authorized=True),
+                "DEMO",
+            )
+            bridge.global_value.balance_type = False
+            self.assertEqual(
+                bridge._reported_account_type(api, authorized=True),
+                "REAL",
+            )
+            bridge.global_value.balance_type = 2
+            self.assertEqual(
+                bridge._reported_account_type(api, authorized=True),
+                "UNKNOWN",
+            )
+        finally:
+            bridge.global_value.balance_type = previous_mode
+
     def test_import_rejects_ambiguous_demo_flag(self):
         packet = (
             '42["auth",{"sessionToken":"masked-session-token","uid":123456,'
@@ -289,7 +319,9 @@ class BridgeAuthParserTest(unittest.TestCase):
     def test_server_success_confirms_authorization_and_assets(self):
         class AcceptedPocketOption:
             def __init__(self, _packet):
-                pass
+                self.api = types.SimpleNamespace(
+                    websocket_client=types.SimpleNamespace(is_demo=True)
+                )
 
             def connect(self):
                 return True, None

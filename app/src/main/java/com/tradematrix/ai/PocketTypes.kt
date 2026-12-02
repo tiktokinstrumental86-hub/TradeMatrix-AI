@@ -32,6 +32,19 @@ fun pocketImportFailureStatus(code: String): String = when (code) {
     else -> "AUTH не найден или недействителен"
 }
 
+fun pocketWebSocketStatusConnected(
+    accountType: String,
+    authorizationConfirmed: Boolean,
+    websocketConnected: Boolean,
+    freshQuotes: Boolean,
+    quoteUpdateCount: Int,
+): Boolean =
+    accountType == "DEMO" &&
+        authorizationConfirmed &&
+        websocketConnected &&
+        freshQuotes &&
+        quoteUpdateCount >= 2
+
 fun pocketConnectionIndicator(
     connectionStatus: String,
     browserStatus: String,
@@ -45,11 +58,13 @@ fun pocketConnectionIndicator(
 ): PocketConnectionIndicator {
     if (
         connectionStatus.startsWith("POCKET OPTION: CONNECTED") &&
-        accountType == "DEMO" &&
-        websocketConnected &&
-        authorizationConfirmed &&
-        freshQuotes &&
-        quoteUpdateCount >= 2
+        pocketWebSocketStatusConnected(
+            accountType = accountType,
+            authorizationConfirmed = authorizationConfirmed,
+            websocketConnected = websocketConnected,
+            freshQuotes = freshQuotes,
+            quoteUpdateCount = quoteUpdateCount,
+        )
     ) {
         return PocketConnectionIndicator.CONNECTED
     }
@@ -69,7 +84,9 @@ fun pocketConnectionIndicator(
     }
 
     if (
-        authStatus == "Проверка" ||
+        authStatus.contains("проверя", ignoreCase = true) ||
+        authStatus.contains("подключаюсь", ignoreCase = true) ||
+        authStatus.contains("ожидаю подтверждение авторизации", ignoreCase = true) ||
         authStatus == "Подтверждён сервером" ||
         connectionStatus.contains("ПОДКЛЮЧЕНИЕ WEBSOCKET", ignoreCase = true) ||
         connectionStatus.contains("авторизация подтверждена", ignoreCase = true)
@@ -86,6 +103,7 @@ fun pocketConnectionIndicator(
 
     if (
         authStatus.contains("поиск", ignoreCase = true) ||
+        authStatus.contains("ищу websocket auth", ignoreCase = true) ||
         authStatus.contains("ожидание входа", ignoreCase = true) ||
         authStatus.contains("ожидается auth", ignoreCase = true) ||
         authStatus.contains("ожидание подтверждения demo", ignoreCase = true) ||

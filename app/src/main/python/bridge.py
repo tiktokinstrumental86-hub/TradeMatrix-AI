@@ -434,6 +434,35 @@ def _disconnect_api():
     global_value.websocket_transport_open = False
     global_value.authorization_confirmed = False
     global_value.first_market_tick_received = False
+    global_value.balance_type = None
+
+
+def _reported_account_type(api, authorized):
+    if not authorized:
+        return "UNKNOWN"
+
+    server_mode = global_value.balance_type
+    if isinstance(server_mode, bool):
+        return "DEMO" if server_mode else "REAL"
+    if isinstance(server_mode, (int, float)):
+        if server_mode == 1:
+            return "DEMO"
+        if server_mode == 0:
+            return "REAL"
+    if isinstance(server_mode, str):
+        normalized = server_mode.strip().lower()
+        if normalized in ("1", "true", "demo", "yes"):
+            return "DEMO"
+        if normalized in ("0", "false", "real", "live", "no"):
+            return "REAL"
+    if server_mode is not None:
+        return "UNKNOWN"
+
+    client = getattr(getattr(api, "api", None), "websocket_client", None)
+    auth_mode = getattr(client, "is_demo", None)
+    if isinstance(auth_mode, bool):
+        return "DEMO" if auth_mode else "REAL"
+    return "UNKNOWN"
 
 
 def connect(ssid):
@@ -564,10 +593,20 @@ def connect(ssid):
                 return _json({"ok": False, "code": "MARKET_DATA_UNAVAILABLE", "error": "Авторизация подтверждена, но каталог рыночных данных не получен"})
 
             account_id = getattr(global_value, "account_id", None)
-            account_type = (
-                ("DEMO" if is_demo else "REAL")
-                if mode_confirmed else "UNKNOWN"
-            )
+            account_type = _reported_account_type(_api, authorized=True)
+            if account_type != "DEMO":
+                _disconnect_api()
+                global_value.connection_phase = "Ошибка подключения"
+                code = "REAL_ACCOUNT" if account_type == "REAL" else "DEMO_MODE_UNCONFIRMED"
+                return _json({
+                    "ok": False,
+                    "code": code,
+                    "error": (
+                        "Обнаружен REAL-счёт. Переключитесь на DEMO."
+                        if code == "REAL_ACCOUNT"
+                        else "Не удалось подтвердить DEMO-режим по принятому AUTH/ответу баланса"
+                    ),
+                })
             return _json({
                 "ok": True,
                 "account_id": str(account_id) if account_id is not None else None,
@@ -757,6 +796,7 @@ def diagnostics():
                 "api_available": False,
                 "websocket_running": False,
                 "authorized": False,
+                "account_type": "UNKNOWN",
                 "first_market_quote": False,
                 "market_data_fresh": False,
                 "connected": False,
@@ -767,6 +807,7 @@ def diagnostics():
             authorized = bool(
                 global_value.authorization_confirmed and api.check_connect()
             )
+            account_type = _reported_account_type(api, authorized)
             time_synced = bool(api.is_time_synced())
             quote_received = bool(global_value.first_market_tick_received)
             market_data_fresh = bool(
@@ -779,6 +820,7 @@ def diagnostics():
                 "api_available": True,
                 "websocket_running": websocket_running,
                 "authorized": authorized,
+                "account_type": account_type,
                 "time_synced": time_synced,
                 "first_market_quote": quote_received,
                 "market_data_fresh": market_data_fresh,

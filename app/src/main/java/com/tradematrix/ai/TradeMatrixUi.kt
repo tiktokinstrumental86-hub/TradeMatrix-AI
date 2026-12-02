@@ -85,7 +85,6 @@ fun TradeMatrixApp(
     pocketPageStatus: String,
     authTransferStatus: String,
     pocketLoginRequired: Boolean,
-    browserDemoConfirmationPending: Boolean,
     accountType: String,
     authorizationConfirmed: Boolean,
     websocketConnected: Boolean,
@@ -201,7 +200,6 @@ fun TradeMatrixApp(
                             pocketPageStatus = pocketPageStatus,
                             authTransferStatus = authTransferStatus,
                             pocketLoginRequired = pocketLoginRequired,
-                            browserDemoConfirmationPending = browserDemoConfirmationPending,
                             accountType = accountType,
                             authorizationConfirmed = authorizationConfirmed,
                             websocketConnected = websocketConnected,
@@ -627,7 +625,6 @@ private fun SettingsScreen(
     pocketPageStatus: String,
     authTransferStatus: String,
     pocketLoginRequired: Boolean,
-    browserDemoConfirmationPending: Boolean,
     accountType: String,
     authorizationConfirmed: Boolean,
     websocketConnected: Boolean,
@@ -693,6 +690,20 @@ private fun SettingsScreen(
                 ?: "Ошибка подключения"
         }
     }
+    val websocketStatusConnected = pocketWebSocketStatusConnected(
+        accountType = accountType,
+        authorizationConfirmed = authorizationConfirmed,
+        websocketConnected = websocketConnected,
+        freshQuotes = freshQuoteReceived,
+        quoteUpdateCount = quoteUpdateCount,
+    )
+    val websocketStatusText = when {
+        accountType == "REAL" -> "Отключён: обнаружен REAL-счёт"
+        !websocketConnected -> "Отключён"
+        !authorizationConfirmed -> "Транспорт открыт; ожидается подтверждение сервера"
+        !websocketStatusConnected -> "AUTH подтверждён; ожидаются две свежие котировки"
+        else -> "Подключён · DEMO, AUTH и котировки подтверждены"
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -735,7 +746,7 @@ private fun SettingsScreen(
                 },
                 authorizationConfirmed,
             )
-            StatusLine("WebSocket", if (websocketConnected) "Подключён" else "Отключён", websocketConnected)
+            StatusLine("WebSocket", websocketStatusText, websocketStatusConnected)
             StatusLine(
                 "Котировки",
                 when {
@@ -748,7 +759,7 @@ private fun SettingsScreen(
             StatusLine(
                 "Аккаунт",
                 when (accountType) {
-                    "DEMO" -> "DEMO подтверждён сервером"
+                    "DEMO" -> "DEMO указан в AUTH; авторизация сервера подтверждена"
                     "REAL" -> "Обнаружен REAL-счёт. Переключитесь на DEMO"
                     else -> "Не удалось подтвердить DEMO-режим"
                 },
@@ -773,18 +784,16 @@ private fun SettingsScreen(
             ) {
                 Text("ПОДКЛЮЧИТЬ ЧЕРЕЗ DEVEL BROWSER")
             }
-            if (browserDemoConfirmationPending) {
-                Button(
-                    onClick = onConfirmPocketDemo,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFFF8A32),
-                        contentColor = Color(0xFF1B1006),
-                    ),
-                ) {
-                    Text("Я ПОДКЛЮЧИЛСЯ К DEMO")
-                }
+            Button(
+                onClick = onConfirmPocketDemo,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFFF8A32),
+                    contentColor = Color(0xFF1B1006),
+                ),
+            ) {
+                Text("Я ПОДКЛЮЧИЛСЯ К DEMO")
             }
             Button(
                 onClick = { manualAuthExpanded = !manualAuthExpanded },
@@ -822,8 +831,10 @@ private fun SettingsScreen(
                 Text("ИМПОРТИРОВАТЬ HAR / AUTH")
             }
             Text(
-                "Кнопка открывает pocketoption.com в Devel Browser. После загрузки откройте Web Inspector, " +
-                    "Network и экспорт HAR (загрузка/поделиться). Передайте HAR в Trade Matrix AI: приложение " +
+                "Кнопка открывает pocketoption.com в Devel Browser. После возврата нажмите «Я ПОДКЛЮЧИЛСЯ К DEMO»: " +
+                    "приложение проверит существующее соединение, но не может прочитать состояние браузера. " +
+                    "Для новой сессии откройте Web Inspector → Network и экспортируйте HAR (загрузка/поделиться). " +
+                    "Передайте HAR в Trade Matrix AI: приложение " +
                     "ищет Socket.IO AUTH именно в WebSocket frames, проверяет Demo и отправляет его существующему " +
                     "клиенту. Само переключение панели и экспорт требуют действия в браузере. " +
                     "Приложение не может проверить состояние входа или продолжить чтение данных из другого приложения " +

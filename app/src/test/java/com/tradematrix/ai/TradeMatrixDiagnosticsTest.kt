@@ -47,6 +47,46 @@ class TradeMatrixDiagnosticsTest {
     }
 
     @Test
+    fun websocketStatusStaysNonGreenUntilDemoAuthAndTwoFreshQuotes() {
+        assertFalse(
+            pocketWebSocketStatusConnected(
+                accountType = "DEMO",
+                authorizationConfirmed = false,
+                websocketConnected = true,
+                freshQuotes = true,
+                quoteUpdateCount = 2,
+            ),
+        )
+        assertFalse(
+            pocketWebSocketStatusConnected(
+                accountType = "DEMO",
+                authorizationConfirmed = true,
+                websocketConnected = true,
+                freshQuotes = true,
+                quoteUpdateCount = 1,
+            ),
+        )
+        assertFalse(
+            pocketWebSocketStatusConnected(
+                accountType = "REAL",
+                authorizationConfirmed = true,
+                websocketConnected = true,
+                freshQuotes = true,
+                quoteUpdateCount = 2,
+            ),
+        )
+        assertTrue(
+            pocketWebSocketStatusConnected(
+                accountType = "DEMO",
+                authorizationConfirmed = true,
+                websocketConnected = true,
+                freshQuotes = true,
+                quoteUpdateCount = 2,
+            ),
+        )
+    }
+
+    @Test
     fun connectionIndicatorShowsWaitingAndErrorsWithoutClaimingConnected() {
         assertEquals(
             PocketConnectionIndicator.WAITING_FOR_AUTH,
@@ -119,6 +159,38 @@ class TradeMatrixDiagnosticsTest {
                 browserStatus = "Найден",
                 pageStatus = "Возврат из браузера; состояние входа недоступно приложению",
                 authStatus = "Ожидается HAR / AUTH после входа",
+                accountType = "UNKNOWN",
+                websocketConnected = false,
+                authorizationConfirmed = false,
+                freshQuotes = false,
+                quoteUpdateCount = 0,
+            ),
+        )
+    }
+
+    @Test
+    fun connectionIndicatorTracksDemoCheckAndAuthSearchStages() {
+        assertEquals(
+            PocketConnectionIndicator.AUTHORIZING,
+            pocketConnectionIndicator(
+                connectionStatus = "Проверяю авторизацию существующего WebSocket-соединения",
+                browserStatus = "Найден",
+                pageStatus = "Состояние входа недоступно приложению",
+                authStatus = "Проверяю авторизацию",
+                accountType = "UNKNOWN",
+                websocketConnected = false,
+                authorizationConfirmed = false,
+                freshQuotes = false,
+                quoteUpdateCount = 0,
+            ),
+        )
+        assertEquals(
+            PocketConnectionIndicator.WAITING_FOR_AUTH,
+            pocketConnectionIndicator(
+                connectionStatus = "Вход/DEMO браузера проверить нельзя",
+                browserStatus = "Найден",
+                pageStatus = "Состояние входа недоступно приложению",
+                authStatus = "Ищу WebSocket AUTH",
                 accountType = "UNKNOWN",
                 websocketConnected = false,
                 authorizationConfirmed = false,

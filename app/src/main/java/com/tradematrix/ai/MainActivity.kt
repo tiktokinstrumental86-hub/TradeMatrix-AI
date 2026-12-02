@@ -88,7 +88,7 @@ class MainActivity : ComponentActivity() {
     private var marketGeneration = 0
     private var browserReturnPending = false
     private var browserLoginReturnPending = false
-    private var browserDemoConfirmationPending by mutableStateOf(false)
+    private var demoCheckInProgress = false
     private var browserDemoConfirmed = false
     private var pendingPocketImportContent: String? = null
 
@@ -112,6 +112,15 @@ class MainActivity : ComponentActivity() {
                     phaseQueryRunning = false
                     if (connectionAttemptActive && phase.isNotBlank()) {
                         connectionStatusText = "Состояние: $phase"
+                        authTransferStatus = when {
+                            phase.contains("Подключение WebSocket", ignoreCase = true) ->
+                                "Подключаюсь к WebSocket"
+                            phase.contains("Получение данных", ignoreCase = true) ->
+                                "Ожидаю подтверждение авторизации и котировок"
+                            phase.contains("Проверка JSON", ignoreCase = true) ->
+                                "Проверяю AUTH"
+                            else -> authTransferStatus
+                        }
                         handler.postDelayed(this, 350)
                     }
                 }
@@ -153,6 +162,8 @@ class MainActivity : ComponentActivity() {
                         append(if (diagnostic.optBoolean("websocket_running")) "ОТКРЫТ" else "НЕ ОТКРЫТ")
                         append("\nАвторизация: ")
                         append(if (diagnostic.optBoolean("authorized")) "ПОДТВЕРЖДЕНА СЕРВЕРОМ" else "НЕ ПОДТВЕРЖДЕНА")
+                        append("\nРежим из принятого AUTH/ответа баланса: ")
+                        append(diagnostic.optString("account_type", "UNKNOWN"))
                         append("\nПервая реальная котировка: ")
                         append(if (diagnostic.optBoolean("first_market_quote")) "ПОЛУЧЕНА" else "НЕ ПОЛУЧЕНА")
                         append("\nАктуальность котировки выбранного инструмента: ")
@@ -170,8 +181,17 @@ class MainActivity : ComponentActivity() {
                         diagnosticsQueryRunning = false
                         pocketWebSocketRunning = diagnostic.optBoolean("websocket_running")
                         pocketAuthorizationConfirmed = diagnostic.optBoolean("authorized")
+                        pocketAccountType = diagnostic.optString("account_type", pocketAccountType)
                         pocketFirstQuoteReceived = diagnostic.optBoolean("first_market_quote")
                         pocketMarketDataFresh = diagnostic.optBoolean("market_data_fresh")
+                        if (pocketAccountType == "REAL" && pocketAuthorizationConfirmed) {
+                            pocketAccountConfirmed = false
+                            pocketQuoteUpdateCount = 0
+                            lastPocketQuoteTimestamp = 0L
+                            pocketState = PocketConnectionState.ERROR
+                            connectionStatusText =
+                                "Состояние: обнаружен REAL-счёт; подключение DEMO остановлено"
+                        }
                         if (
                             pocketState == PocketConnectionState.CONNECTED &&
                             (!pocketWebSocketRunning || !pocketAuthorizationConfirmed ||
@@ -227,7 +247,6 @@ class MainActivity : ComponentActivity() {
                     pocketPageStatus = pocketPageStatus,
                     authTransferStatus = authTransferStatus,
                     pocketLoginRequired = pocketLoginRequired,
-                    browserDemoConfirmationPending = browserDemoConfirmationPending,
                     accountType = pocketAccountType,
                     authorizationConfirmed = pocketAuthorizationConfirmed,
                     websocketConnected = pocketWebSocketRunning,
@@ -275,14 +294,12 @@ class MainActivity : ComponentActivity() {
             browserReturnPending = false
             if (browserLoginReturnPending) {
                 browserLoginReturnPending = false
-                browserDemoConfirmationPending = true
                 pocketPageStatus = "Возврат из браузера; подтвердите активный DEMO-счёт"
                 authTransferStatus = "Ожидание подтверждения DEMO и HAR / AUTH"
                 connectionStatusText =
                     "Состояние: подтвердите DEMO в Pocket Option\n" +
                         "Приложение не может проверить вход или выбранный счёт внутри Devel Browser."
             } else {
-                browserDemoConfirmationPending = true
                 pocketPageStatus = "Вернулись из браузера; подтвердите активный DEMO-счёт"
             }
         }
@@ -369,7 +386,7 @@ class MainActivity : ComponentActivity() {
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
         pocketLoginRequired = false
         pocketAccountType = "UNKNOWN"
-        authTransferStatus = "Проверка"
+        authTransferStatus = "Проверяю DEMO"
         pocketQuoteUpdateCount = 0
         lastPocketQuoteTimestamp = 0L
         pocketAccountConfirmed = false
@@ -410,6 +427,10 @@ class MainActivity : ComponentActivity() {
                     subscribePocketPair()
                 } else {
                     val code = result.optString("code", "WEBSOCKET_CONNECT_ERROR")
+                    val safeError = TradeMatrixApplication.describeDiagnosticError(
+                        IllegalStateException(result.optString("error", "Unknown connection error")),
+                    )
+                    Log.w("TradeMatrixDiag", "AUTH connection failed: code=$code; $safeError")
                     pocketLoginRequired = pocketLoginRequiredForCode(code)
                     pocketAccountType = when (code) {
                         "REAL_ACCOUNT" -> "REAL"
@@ -481,66 +502,123 @@ class MainActivity : ComponentActivity() {
 
         val browserIntent = Intent(Intent.ACTION_VIEW, url)
             .setPackage(DEV_BROWSER_PACKAGE)
-        if (browserIntent.resolveActivity(packageManager) == null) {
-            pocketPageStatus = "Dev Browser не подтвердил обработку ссылки"
-            try {
-                startActivity(launchIntent)
-                browserReturnPending = true
-                browserLoginReturnPending = loginPage
-                Toast.makeText(
-                    this,
-                    "Dev Browser найден и запущен, но нужная страница не открыта. " +
-                        "Проверьте поддержку ссылки в браузере.",
-                    Toast.LENGTH_LONG,
-                ).show()
-            } catch (error: android.content.ActivityNotFoundException) {
-                devBrowserStatus = "Не удалось запустить: ${error.javaClass.simpleName}"
-                Toast.makeText(this, "Dev Browser: $devBrowserStatus", Toast.LENGTH_LONG).show()
-            } catch (error: SecurityException) {
-                devBrowserStatus = "Запуск запрещён: ${error.javaClass.simpleName}"
-                Toast.makeText(this, "Dev Browser: $devBrowserStatus", Toast.LENGTH_LONG).show()
-            }
-            return
-        }
-
         try {
             browserDemoConfirmed = false
-            browserDemoConfirmationPending = false
-            startActivity(browserIntent)
-            pocketPageStatus = if (loginPage) {
-                "Открываем официальную страницу входа в Devel Browser"
-            } else {
-                "Открытие Pocket Option передано Devel Browser"
-            }
             browserReturnPending = true
             browserLoginReturnPending = loginPage
-            browserDemoConfirmationPending = true
+            startActivity(browserIntent)
+            pocketPageStatus =
+                "Ссылка передана Devel Browser; загрузка страницы не доступна для проверки"
             if (loginPage) {
                 pocketLoginRequired = false
                 authTransferStatus = "Ожидается вход и HAR / AUTH"
             }
 
         } catch (error: android.content.ActivityNotFoundException) {
-            pocketPageStatus = "Не удалось открыть ссылку (${error.javaClass.simpleName})"
-            Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(launchIntent)
+                pocketPageStatus =
+                    "Devel Browser запущен; Android не подтверждает загрузку Pocket Option"
+            } catch (launchError: android.content.ActivityNotFoundException) {
+                browserReturnPending = false
+                pocketPageStatus = "Не удалось запустить Devel Browser (${launchError.javaClass.simpleName})"
+                Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
+            } catch (launchError: SecurityException) {
+                browserReturnPending = false
+                pocketPageStatus = "Запуск запрещён (${launchError.javaClass.simpleName})"
+                Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
+            }
         } catch (error: SecurityException) {
+            browserReturnPending = false
             pocketPageStatus = "Не удалось открыть ссылку (${error.javaClass.simpleName})"
             Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun confirmPocketDemo() {
-        if (!browserDemoConfirmationPending) return
-        browserDemoConfirmationPending = false
+        if (demoCheckInProgress) {
+            authTransferStatus = "Проверка уже выполняется"
+            return
+        }
+        demoCheckInProgress = true
+        // This records the user's declaration only. Server AUTH is still required below.
         browserDemoConfirmed = true
-        pocketPageStatus = "Пользователь подтвердил DEMO; ожидается проверка AUTH"
-        authTransferStatus = "Ожидается AUTH; режим будет проверен по isDemo"
-        connectionStatusText =
-            "Состояние: DEMO отмечен пользователем\n" +
-                "Фактический режим будет проверен по явному isDemo в AUTH до WebSocket."
+        pocketPageStatus = "Состояние входа и счёта в Devel Browser недоступно приложению"
+        authTransferStatus = "Проверяю авторизацию"
+        connectionStatusText = "Проверяю авторизацию существующего WebSocket-соединения…"
+        Log.i("TradeMatrixDiag", "DEMO confirmation requested; checking existing sanitized connection state")
         val pendingContent = pendingPocketImportContent
         pendingPocketImportContent = null
-        if (pendingContent != null) importSharedContent(pendingContent)
+        connectionProgressExecutor.execute {
+            val diagnostic = try {
+                PocketPythonBridge.diagnostics()
+            } catch (error: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put(
+                        "error",
+                        "Не удалось проверить существующее соединение: " +
+                            TradeMatrixApplication.describeDiagnosticError(error),
+                    )
+                }
+            }
+            handler.post {
+                demoCheckInProgress = false
+                authTransferStatus = "Проверяю DEMO"
+                val authorized = diagnostic.optBoolean("authorized")
+                val accountType = diagnostic.optString("account_type", "UNKNOWN")
+                pocketWebSocketRunning = diagnostic.optBoolean("websocket_running")
+                pocketAuthorizationConfirmed = authorized
+                pocketAccountType = accountType
+                pocketFirstQuoteReceived = diagnostic.optBoolean("first_market_quote")
+                pocketMarketDataFresh = diagnostic.optBoolean("market_data_fresh")
+                pocketTimeSynced = diagnostic.optBoolean("time_synced")
+                pocketAccountConfirmed = false
+
+                if (authorized && accountType == "DEMO") {
+                    pocketAccountConfirmed = true
+                    pocketLoginRequired = false
+                    pocketState = PocketConnectionState.RECEIVING_QUOTES
+                    authTransferStatus = "Подтверждён сервером · подключаюсь к котировкам"
+                    connectionStatusText =
+                        "Авторизация WebSocket подтверждена; DEMO определён по принятому AUTH. " +
+                            "Ожидаю свежие котировки."
+                    Log.i(
+                        "TradeMatrixDiag",
+                        "Existing WebSocket AUTH confirmed; mode=DEMO, " +
+                            "websocket=${pocketWebSocketRunning}, freshQuotes=${pocketMarketDataFresh}",
+                    )
+                    subscribePocketPair()
+                } else if (authorized && accountType == "REAL") {
+                    pocketState = PocketConnectionState.ERROR
+                    authTransferStatus = "Обнаружен REAL-счёт. Переключитесь на DEMO"
+                    connectionStatusText =
+                        "WebSocket авторизован, но принят AUTH/ответ баланса указывает REAL. " +
+                            "Подключение DEMO не выполняется."
+                    Log.w("TradeMatrixDiag", "Existing authorized WebSocket is REAL; DEMO connection refused")
+                } else if (pendingContent != null) {
+                    authTransferStatus = "Ищу WebSocket AUTH"
+                    importSharedContent(pendingContent)
+                } else if (!diagnostic.optBoolean("ok", false)) {
+                    authTransferStatus = "Ошибка проверки авторизации"
+                    connectionStatusText = diagnostic.optString(
+                        "error",
+                        "Не удалось проверить существующее соединение",
+                    )
+                    Log.w("TradeMatrixDiag", connectionStatusText)
+                } else {
+                    authTransferStatus = "Ищу WebSocket AUTH"
+                    connectionStatusText =
+                        "Вход/DEMO браузера проверить нельзя. Devel Browser не предоставляет " +
+                            "документированный интерфейс передачи AUTH. Поделитесь HAR или вставьте " +
+                            "полное 42[\"auth\", {...}] сообщение; сервер проверит авторизацию и DEMO."
+                    Log.i(
+                        "TradeMatrixDiag",
+                        "No authorized local WebSocket or imported AUTH; manual HAR/AUTH is required",
+                    )
+                }
+            }
+        }
     }
 
     private fun handleIncomingIntent(incoming: Intent?) {
