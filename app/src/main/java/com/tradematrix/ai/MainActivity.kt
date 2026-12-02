@@ -17,6 +17,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import org.json.JSONArray
+import org.json.JSONTokener
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -43,7 +45,8 @@ class MainActivity : ComponentActivity() {
     private var authInput by mutableStateOf("")
     private var devBrowserStatus by mutableStateOf("Проверка")
     private var pocketPageStatus by mutableStateOf("Не открыта")
-    private var authTransferStatus by mutableStateOf("Ожидается")
+    private var authTransferStatus by mutableStateOf("Ожидание входа в Pocket Option")
+    private var pocketLoginRequired by mutableStateOf(false)
     private var connectionStatusText by mutableStateOf(
         "POCKET OPTION: DISCONNECTED\nАвторизация не подтверждена\nWebSocket отключён",
     )
@@ -68,6 +71,8 @@ class MainActivity : ComponentActivity() {
     private var pocketAuthorizationConfirmed by mutableStateOf(false)
     private var pocketFirstQuoteReceived by mutableStateOf(false)
     private var pocketMarketDataFresh by mutableStateOf(false)
+    private var pocketQuoteUpdateCount by mutableIntStateOf(0)
+    private var lastPocketQuoteTimestamp = 0L
     private var pocketServerTimestamp = 0L
     private var signalExpiresMillis = 0L
     private var signalEndPrice: Double? = null
@@ -82,6 +87,10 @@ class MainActivity : ComponentActivity() {
     private var quoteQueryRunning = false
     private var marketGeneration = 0
     private var browserReturnPending = false
+    private var browserLoginReturnPending = false
+    private var browserDemoConfirmationPending by mutableStateOf(false)
+    private var browserDemoConfirmed = false
+    private var pendingPocketImportContent: String? = null
 
     private val pocketLatestPrice: Double?
         get() = pocketSnapshot?.currentPrice
@@ -168,6 +177,10 @@ class MainActivity : ComponentActivity() {
                             (!pocketWebSocketRunning || !pocketAuthorizationConfirmed ||
                                 !pocketFirstQuoteReceived || !pocketMarketDataFresh)
                         ) {
+                            if (!pocketWebSocketRunning || !pocketAuthorizationConfirmed) {
+                                pocketQuoteUpdateCount = 0
+                                lastPocketQuoteTimestamp = 0L
+                            }
                             pocketState = if (pocketWebSocketRunning && pocketAuthorizationConfirmed) {
                                 PocketConnectionState.RECEIVING_QUOTES
                             } else {
@@ -213,11 +226,14 @@ class MainActivity : ComponentActivity() {
                     devBrowserStatus = devBrowserStatus,
                     pocketPageStatus = pocketPageStatus,
                     authTransferStatus = authTransferStatus,
+                    pocketLoginRequired = pocketLoginRequired,
+                    browserDemoConfirmationPending = browserDemoConfirmationPending,
                     accountType = pocketAccountType,
                     authorizationConfirmed = pocketAuthorizationConfirmed,
                     websocketConnected = pocketWebSocketRunning,
                     firstQuoteReceived = pocketFirstQuoteReceived,
                     freshQuoteReceived = pocketMarketDataFresh,
+                    quoteUpdateCount = pocketQuoteUpdateCount,
                     snapshot = pocketSnapshot,
                     analysis = latestAnalysis,
                     signalTiming = signalTimingText,
@@ -232,9 +248,15 @@ class MainActivity : ComponentActivity() {
                     onConnectPocket = ::verifyPocketAccount,
                     onAuthInputChange = {
                         authInput = it
-                        authTransferStatus = if (it.isBlank()) "Ожидается" else "Введён вручную"
+                        authTransferStatus = if (it.isBlank()) {
+                            "Ожидание входа в Pocket Option"
+                        } else {
+                            "Введён вручную"
+                        }
                     },
                     onOpenPocket = ::openDevBrowser,
+                    onPocketLogin = ::openPocketLogin,
+                    onConfirmPocketDemo = ::confirmPocketDemo,
                     onImportPocketAuth = { importFilePicker.launch(arrayOf("*/*")) },
                     onRequestSignal = ::requestPocketSignal,
                     onStrategyChanged = ::updateStrategy,
@@ -251,7 +273,18 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (browserReturnPending) {
             browserReturnPending = false
-            pocketPageStatus = "Возврат выполнен; страница во внешнем браузере не подтверждается"
+            if (browserLoginReturnPending) {
+                browserLoginReturnPending = false
+                browserDemoConfirmationPending = true
+                pocketPageStatus = "Возврат из браузера; подтвердите активный DEMO-счёт"
+                authTransferStatus = "Ожидание подтверждения DEMO и HAR / AUTH"
+                connectionStatusText =
+                    "Состояние: подтвердите DEMO в Pocket Option\n" +
+                        "Приложение не может проверить вход или выбранный счёт внутри Devel Browser."
+            } else {
+                browserDemoConfirmationPending = true
+                pocketPageStatus = "Вернулись из браузера; подтвердите активный DEMO-счёт"
+            }
         }
     }
 
@@ -267,6 +300,7 @@ class MainActivity : ComponentActivity() {
         handler.removeCallbacks(diagnosticsRunnable)
         connectionAttemptActive = false
         authInput = ""
+        pendingPocketImportContent = null
         executor.execute {
             try {
                 PocketPythonBridge.disconnect()
@@ -284,6 +318,8 @@ class MainActivity : ComponentActivity() {
     private fun selectPair(position: Int) {
         if (position !in MarketDataRepository.instruments.indices || position == selectedPairIndex) return
         selectedPairIndex = position
+        pocketQuoteUpdateCount = 0
+        lastPocketQuoteTimestamp = 0L
         prefs.edit().putInt("selectedPair", position).apply()
         marketGeneration++
         pocketSnapshot = null
@@ -312,10 +348,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun verifyPocketAccount() {
+        if (!browserDemoConfirmed) {
+            authTransferStatus = "Подтвердите активный DEMO перед проверкой AUTH"
+            connectionStatusText =
+                "Состояние: ожидание подтверждения DEMO\n" +
+                    "Откройте Pocket Option, выберите DEMO и подтвердите это в приложении."
+            return
+        }
         val ssid = authInput.trim()
         authInput = ""
         if (ssid.isBlank()) {
-            authTransferStatus = "Ожидается"
+            authTransferStatus = "Ожидание входа в Pocket Option"
             connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\nВставьте полный пакет авторизации."
             return
         }
@@ -324,7 +367,11 @@ class MainActivity : ComponentActivity() {
 
     private fun connectPocketAccount(ssid: String, source: String) {
         pocketState = PocketConnectionState.VERIFYING_ACCOUNT
+        pocketLoginRequired = false
+        pocketAccountType = "UNKNOWN"
         authTransferStatus = "Проверка"
+        pocketQuoteUpdateCount = 0
+        lastPocketQuoteTimestamp = 0L
         pocketAccountConfirmed = false
         pocketWebSocketRunning = false
         pocketAuthorizationConfirmed = false
@@ -350,6 +397,7 @@ class MainActivity : ComponentActivity() {
                 handler.removeCallbacks(connectionPhasePoll)
                 if (result.optBoolean("ok", false)) {
                     authTransferStatus = "Подтверждён сервером"
+                    pocketLoginRequired = false
                     pocketAccountConfirmed = true
                     pocketAuthorizationConfirmed = result.optString("authorization") == "CONFIRMED"
                     pocketAccountId = result.optString("account_id").takeIf { it.isNotBlank() }
@@ -361,14 +409,22 @@ class MainActivity : ComponentActivity() {
                     updatePocketStatus("Авторизация подтверждена сервером; получение рыночных данных")
                     subscribePocketPair()
                 } else {
-                    authTransferStatus = when (result.optString("code")) {
-                        "AUTH_PARSE_ERROR", "AUTH_REJECTED" -> "Недействителен"
+                    val code = result.optString("code", "WEBSOCKET_CONNECT_ERROR")
+                    pocketLoginRequired = pocketLoginRequiredForCode(code)
+                    pocketAccountType = when (code) {
+                        "REAL_ACCOUNT" -> "REAL"
+                        else -> "UNKNOWN"
+                    }
+                    authTransferStatus = when (code) {
+                        "AUTH_PARSE_ERROR" -> "Недействителен"
+                        "AUTH_REJECTED" -> "Сессия отклонена; требуется авторизация Pocket Option"
+                        "REAL_ACCOUNT" -> "Обнаружен REAL-счёт. Переключитесь на DEMO"
+                        "DEMO_MODE_UNCONFIRMED" -> "Не удалось подтвердить DEMO-режим"
                         else -> "Не подтверждён сервером"
                     }
                     pocketAccountConfirmed = false
                     pocketAccountId = null
                     pocketState = PocketConnectionState.ERROR
-                    val code = result.optString("code", "WEBSOCKET_CONNECT_ERROR")
                     connectionStatusText = "Состояние: ОШИБКА ПОДКЛЮЧЕНИЯ\n" +
                         "$code\n" +
                         result.optString("error", "PocketOptionApi did not confirm the session")
@@ -403,13 +459,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openDevBrowser() {
+        openPocketInDevBrowser(
+            Uri.parse("https://pocketoption.com/"),
+            loginPage = false,
+        )
+    }
+
+    private fun openPocketLogin() {
+        openPocketInDevBrowser(
+            Uri.parse("https://pocketoption.com/en/login/"),
+            loginPage = true,
+        )
+    }
+
+    private fun openPocketInDevBrowser(url: Uri, loginPage: Boolean) {
         val launchIntent = refreshDevBrowserStatus()
         if (launchIntent == null) {
             Toast.makeText(this, "Dev Browser: $devBrowserStatus", Toast.LENGTH_LONG).show()
             return
         }
 
-        val url = Uri.parse("https://pocketoption.com/")
         val browserIntent = Intent(Intent.ACTION_VIEW, url)
             .setPackage(DEV_BROWSER_PACKAGE)
         if (browserIntent.resolveActivity(packageManager) == null) {
@@ -417,9 +486,11 @@ class MainActivity : ComponentActivity() {
             try {
                 startActivity(launchIntent)
                 browserReturnPending = true
+                browserLoginReturnPending = loginPage
                 Toast.makeText(
                     this,
-                    "Dev Browser найден и запущен, но ссылка не открыта. Откройте Pocket Option вручную.",
+                    "Dev Browser найден и запущен, но нужная страница не открыта. " +
+                        "Проверьте поддержку ссылки в браузере.",
                     Toast.LENGTH_LONG,
                 ).show()
             } catch (error: android.content.ActivityNotFoundException) {
@@ -433,9 +504,22 @@ class MainActivity : ComponentActivity() {
         }
 
         try {
+            browserDemoConfirmed = false
+            browserDemoConfirmationPending = false
             startActivity(browserIntent)
-            pocketPageStatus = "Открытие передано Dev Browser"
+            pocketPageStatus = if (loginPage) {
+                "Открываем официальную страницу входа в Devel Browser"
+            } else {
+                "Открытие Pocket Option передано Devel Browser"
+            }
             browserReturnPending = true
+            browserLoginReturnPending = loginPage
+            browserDemoConfirmationPending = true
+            if (loginPage) {
+                pocketLoginRequired = false
+                authTransferStatus = "Ожидается вход и HAR / AUTH"
+            }
+
         } catch (error: android.content.ActivityNotFoundException) {
             pocketPageStatus = "Не удалось открыть ссылку (${error.javaClass.simpleName})"
             Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
@@ -443,6 +527,20 @@ class MainActivity : ComponentActivity() {
             pocketPageStatus = "Не удалось открыть ссылку (${error.javaClass.simpleName})"
             Toast.makeText(this, "Dev Browser: $pocketPageStatus", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun confirmPocketDemo() {
+        if (!browserDemoConfirmationPending) return
+        browserDemoConfirmationPending = false
+        browserDemoConfirmed = true
+        pocketPageStatus = "Пользователь подтвердил DEMO; ожидается проверка AUTH"
+        authTransferStatus = "Ожидается AUTH; режим будет проверен по isDemo"
+        connectionStatusText =
+            "Состояние: DEMO отмечен пользователем\n" +
+                "Фактический режим будет проверен по явному isDemo в AUTH до WebSocket."
+        val pendingContent = pendingPocketImportContent
+        pendingPocketImportContent = null
+        if (pendingContent != null) importSharedContent(pendingContent)
     }
 
     private fun handleIncomingIntent(incoming: Intent?) {
@@ -504,40 +602,40 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun importSharedUris(uris: List<Uri>) {
+        authTransferStatus = "Чтение файлов HAR / AUTH"
         importExecutor.execute {
-            var lastError = "В переданных файлах не найден полный Demo AUTH"
+            val combinedContent = JSONArray()
+            var lastReadError: String? = null
             for (uri in uris) {
                 val content = try {
                     contentResolver.openInputStream(uri)?.use(::readImportedText)
                         ?: throw IllegalStateException("Не удалось открыть переданный файл")
                 } catch (error: Exception) {
-                    lastError = "Не удалось прочитать файл (${error.javaClass.simpleName})"
+                    lastReadError = "Не удалось прочитать файл (${error.javaClass.simpleName})"
                     continue
                 }
-                val result = try {
-                    PocketPythonBridge.extractImportedAuth(content)
-                } catch (error: Exception) {
-                    JSONObject().apply {
-                        put("ok", false)
-                        put("error", "Не удалось разобрать HAR / AUTH (${error.javaClass.simpleName})")
-                    }
-                }
-                if (result.optBoolean("ok", false)) {
-                    val packet = result.optString("auth_packet")
-                    if (packet.isNotBlank()) {
-                        handler.post {
-                            authInput = ""
-                            connectPocketAccount(packet, "Demo AUTH из общего экспорта; проверка сервера")
-                        }
-                        return@execute
-                    }
-                }
-                lastError = result.optString("error").ifBlank { lastError }
+                combinedContent.put(parseImportedJsonOrText(content))
             }
-            handler.post {
-                authTransferStatus = "AUTH не найден или недействителен"
-                connectionStatusText = "Состояние: ошибка импорта\n$lastError"
+            if (combinedContent.length() == 0) {
+                handler.post {
+                    authTransferStatus = "Импорт недействителен"
+                    connectionStatusText = "Состояние: ошибка импорта\n" +
+                        (lastReadError ?: "В переданных файлах нет данных.")
+                }
+                return@execute
             }
+            val combinedText = combinedContent.toString()
+            handler.post { importSharedContent(combinedText) }
+        }
+    }
+
+    private fun parseImportedJsonOrText(content: String): Any {
+        return try {
+            val tokener = JSONTokener(content)
+            val parsed = tokener.nextValue()
+            if (tokener.nextClean() == '\u0000') parsed else content
+        } catch (_: Exception) {
+            content
         }
     }
 
@@ -556,51 +654,61 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun importSharedContent(content: String) {
-        if (content.isBlank()) {
-            handler.post {
+        handler.post {
+            if (content.isBlank()) {
                 authTransferStatus = "Импорт недействителен"
                 connectionStatusText = "Состояние: ошибка импорта\nПереданный HAR / AUTH пуст."
+                return@post
             }
-            return
-        }
-        if (content.length > MAX_IMPORTED_CONTENT_BYTES) {
-            handler.post {
+            if (content.length > MAX_IMPORTED_CONTENT_BYTES) {
                 authTransferStatus = "Импорт недействителен"
                 connectionStatusText = "Состояние: ошибка импорта\nФайл превышает лимит импорта 25 МБ."
+                return@post
             }
-            return
-        }
-
-        handler.post {
+            if (!browserDemoConfirmed) {
+                pendingPocketImportContent = content
+                authTransferStatus = "Подтвердите активный DEMO перед поиском AUTH"
+                connectionStatusText =
+                    "Состояние: ожидание подтверждения DEMO\n" +
+                        "Нажмите «Я ПОДКЛЮЧИЛСЯ К DEMO» после проверки счёта в Pocket Option."
+                return@post
+            }
             authTransferStatus = "Поиск AUTH"
             connectionStatusText = "Состояние: поиск Demo AUTH в переданных данных"
-        }
-        importExecutor.execute {
-            val result = try {
-                PocketPythonBridge.extractImportedAuth(content)
-            } catch (error: Exception) {
-                JSONObject().apply {
-                    put("ok", false)
-                    put("error", "Не удалось разобрать HAR / AUTH (${error.javaClass.simpleName})")
+            importExecutor.execute {
+                val result = try {
+                    PocketPythonBridge.extractImportedAuth(content)
+                } catch (error: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", "Не удалось разобрать HAR / AUTH (${error.javaClass.simpleName})")
+                    }
+                }
+                handler.post {
+                    finishImportedAuthImport(result)
                 }
             }
-            handler.post {
-                if (!result.optBoolean("ok", false)) {
-                    authTransferStatus = "AUTH не найден или недействителен"
-                    connectionStatusText =
-                        "Состояние: ошибка импорта\n${result.optString("error", "Не удалось извлечь Demo AUTH")}"
-                    return@post
-                }
-                val packet = result.optString("auth_packet")
-                if (packet.isBlank()) {
-                    authTransferStatus = "Импорт недействителен"
-                    connectionStatusText = "Состояние: ошибка импорта\nИмпорт не вернул AUTH-пакет."
-                    return@post
-                }
-                authInput = ""
-                connectPocketAccount(packet, "Demo AUTH из экспорта; проверка сервера")
-            }
         }
+    }
+
+    private fun finishImportedAuthImport(result: JSONObject) {
+        if (!result.optBoolean("ok", false)) {
+            val code = result.optString("code")
+            authTransferStatus = pocketImportFailureStatus(code)
+            pocketAccountType = if (code == "REAL_ACCOUNT") "REAL" else "UNKNOWN"
+            connectionStatusText =
+                "Состояние: $authTransferStatus\n" +
+                    result.optString("error", "Не удалось извлечь или проверить данные сессии")
+            return
+        }
+        val packet = result.optString("auth_packet")
+        if (packet.isBlank()) {
+            authTransferStatus = "Импорт недействителен"
+            connectionStatusText = "Состояние: ошибка импорта\nИмпорт не вернул AUTH-пакет."
+            return
+        }
+        authInput = ""
+        connectPocketAccount(packet, "Demo AUTH из экспорта; проверка сервера")
     }
 
     private fun loadPocketAssets(assetsObject: JSONObject?) {
@@ -688,6 +796,7 @@ class MainActivity : ComponentActivity() {
             pocketTimeSynced &&
             pocketFirstQuoteReceived &&
             pocketMarketDataFresh &&
+            pocketQuoteUpdateCount >= MIN_CONNECTED_QUOTE_UPDATES &&
             pocketState == PocketConnectionState.CONNECTED &&
             snapshot?.currentPrice != null &&
             snapshot.candles.size >= 2 &&
@@ -812,7 +921,11 @@ class MainActivity : ComponentActivity() {
                     pocketSnapshot = snapshot.ticks.lastOrNull()?.let {
                         snapshot.withTick(it, MarketDataRepository.CANDLE_PERIOD_SECONDS)
                     } ?: snapshot
-                    if (pocketSnapshot?.currentPrice != null && isSnapshotFresh(pocketSnapshot)) {
+                    if (
+                        pocketSnapshot?.currentPrice != null &&
+                        isSnapshotFresh(pocketSnapshot) &&
+                        pocketQuoteUpdateCount >= MIN_CONNECTED_QUOTE_UPDATES
+                    ) {
                         pocketState = PocketConnectionState.CONNECTED
                     } else {
                         pocketState = PocketConnectionState.RECEIVING_QUOTES
@@ -858,6 +971,8 @@ class MainActivity : ComponentActivity() {
                     pocketWebSocketRunning = false
                     pocketAuthorizationConfirmed = false
                     pocketMarketDataFresh = false
+                    pocketQuoteUpdateCount = 0
+                    lastPocketQuoteTimestamp = 0L
                     pocketState = PocketConnectionState.RECONNECTING
                     val code = result.optString("code")
                     val detail = result.optString("error").ifBlank {
@@ -875,6 +990,10 @@ class MainActivity : ComponentActivity() {
                 val timestamp = normalizeSeconds(result.optLong("timestamp", 0L))
                 val price = result.optDouble("price", Double.NaN)
                 if (timestamp <= 0 || !price.isFinite() || price <= 0) return@post
+                if (timestamp > lastPocketQuoteTimestamp) {
+                    lastPocketQuoteTimestamp = timestamp
+                    pocketQuoteUpdateCount++
+                }
 
                 val current = pocketSnapshot
                 val instrument = currentInstrument()
@@ -895,7 +1014,10 @@ class MainActivity : ComponentActivity() {
                     MarketTick(timestamp, price),
                     MarketDataRepository.CANDLE_PERIOD_SECONDS,
                 )
-                pocketState = if (isSnapshotFresh(pocketSnapshot)) {
+                pocketState = if (
+                    isSnapshotFresh(pocketSnapshot) &&
+                    pocketQuoteUpdateCount >= MIN_CONNECTED_QUOTE_UPDATES
+                ) {
                     PocketConnectionState.CONNECTED
                 } else {
                     PocketConnectionState.RECEIVING_QUOTES
@@ -1043,5 +1165,6 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val DEV_BROWSER_PACKAGE = "ooo.alienz.devinspector"
         private const val MAX_IMPORTED_CONTENT_BYTES = 25 * 1024 * 1024
+        private const val MIN_CONNECTED_QUOTE_UPDATES = 2
     }
 }

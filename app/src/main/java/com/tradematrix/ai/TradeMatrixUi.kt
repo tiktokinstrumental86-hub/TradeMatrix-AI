@@ -84,11 +84,14 @@ fun TradeMatrixApp(
     devBrowserStatus: String,
     pocketPageStatus: String,
     authTransferStatus: String,
+    pocketLoginRequired: Boolean,
+    browserDemoConfirmationPending: Boolean,
     accountType: String,
     authorizationConfirmed: Boolean,
     websocketConnected: Boolean,
     firstQuoteReceived: Boolean,
     freshQuoteReceived: Boolean,
+    quoteUpdateCount: Int,
     snapshot: MarketSnapshot?,
     analysis: SourceAnalysisResult?,
     signalTiming: String,
@@ -103,6 +106,8 @@ fun TradeMatrixApp(
     onExpirationSelected: (Int) -> Unit,
     onConnectPocket: () -> Unit,
     onOpenPocket: () -> Unit,
+    onPocketLogin: () -> Unit,
+    onConfirmPocketDemo: () -> Unit,
     onImportPocketAuth: () -> Unit,
     onRequestSignal: () -> Unit,
     onStrategyChanged: (String, Boolean) -> Unit,
@@ -110,7 +115,12 @@ fun TradeMatrixApp(
     var selectedTab by remember { mutableStateOf(TradeTab.HOME) }
     val pair = MarketDataRepository.instruments.getOrNull(selectedPair)
     val expiration = MarketDataRepository.expirations.getOrNull(selectedExpiration)
-    val connected = connectionStatus.startsWith("POCKET OPTION: CONNECTED")
+    val connected = connectionStatus.startsWith("POCKET OPTION: CONNECTED") &&
+        accountType == "DEMO" &&
+        authorizationConfirmed &&
+        websocketConnected &&
+        freshQuoteReceived &&
+        quoteUpdateCount >= 2
     val colors = darkColorScheme(
         primary = Green,
         secondary = Blue,
@@ -190,11 +200,14 @@ fun TradeMatrixApp(
                             devBrowserStatus = devBrowserStatus,
                             pocketPageStatus = pocketPageStatus,
                             authTransferStatus = authTransferStatus,
+                            pocketLoginRequired = pocketLoginRequired,
+                            browserDemoConfirmationPending = browserDemoConfirmationPending,
                             accountType = accountType,
                             authorizationConfirmed = authorizationConfirmed,
                             websocketConnected = websocketConnected,
                             firstQuoteReceived = firstQuoteReceived,
                             freshQuoteReceived = freshQuoteReceived,
+                            quoteUpdateCount = quoteUpdateCount,
                             marketSyncStatus = marketSyncStatus,
                             demoDealsStatus = demoDealsStatus,
                             authInput = authInput,
@@ -203,6 +216,8 @@ fun TradeMatrixApp(
                             onAuthInputChange = onAuthInputChange,
                             onConnectPocket = onConnectPocket,
                             onOpenPocket = onOpenPocket,
+                            onPocketLogin = onPocketLogin,
+                            onConfirmPocketDemo = onConfirmPocketDemo,
                             onImportPocketAuth = onImportPocketAuth,
                             onStrategyChanged = onStrategyChanged,
                         )
@@ -611,11 +626,14 @@ private fun SettingsScreen(
     devBrowserStatus: String,
     pocketPageStatus: String,
     authTransferStatus: String,
+    pocketLoginRequired: Boolean,
+    browserDemoConfirmationPending: Boolean,
     accountType: String,
     authorizationConfirmed: Boolean,
     websocketConnected: Boolean,
     firstQuoteReceived: Boolean,
     freshQuoteReceived: Boolean,
+    quoteUpdateCount: Int,
     marketSyncStatus: String,
     demoDealsStatus: String,
     authInput: String,
@@ -624,11 +642,57 @@ private fun SettingsScreen(
     onAuthInputChange: (String) -> Unit,
     onConnectPocket: () -> Unit,
     onOpenPocket: () -> Unit,
+    onPocketLogin: () -> Unit,
+    onConfirmPocketDemo: () -> Unit,
     onImportPocketAuth: () -> Unit,
     onStrategyChanged: (String, Boolean) -> Unit,
 ) {
     var showDiagnostics by remember { mutableStateOf(false) }
-    val connected = connectionStatus.startsWith("POCKET OPTION: CONNECTED")
+    var manualAuthExpanded by remember { mutableStateOf(false) }
+    val indicator = pocketConnectionIndicator(
+        connectionStatus = connectionStatus,
+        browserStatus = devBrowserStatus,
+        pageStatus = pocketPageStatus,
+        authStatus = authTransferStatus,
+        accountType = accountType,
+        websocketConnected = websocketConnected,
+        authorizationConfirmed = authorizationConfirmed,
+        freshQuotes = freshQuoteReceived,
+        quoteUpdateCount = quoteUpdateCount,
+    )
+    val indicatorColor = when (indicator) {
+        PocketConnectionIndicator.DISCONNECTED -> Color(0xFF8993A4)
+        PocketConnectionIndicator.BROWSER_OPENING -> Color(0xFFFFD54F)
+        PocketConnectionIndicator.WAITING_FOR_AUTH -> Color(0xFFFF8A32)
+        PocketConnectionIndicator.AUTHORIZING -> Color(0xFF4F9BFF)
+        PocketConnectionIndicator.CONNECTED -> Color(0xFF35D07F)
+        PocketConnectionIndicator.ERROR -> Color(0xFFFF5A67)
+    }
+    val indicatorText = when (indicator) {
+        PocketConnectionIndicator.DISCONNECTED -> "Pocket Option не подключён"
+        PocketConnectionIndicator.BROWSER_OPENING -> "Открываем Pocket Option"
+        PocketConnectionIndicator.WAITING_FOR_AUTH -> "Ожидаем Web Inspector / HAR"
+        PocketConnectionIndicator.AUTHORIZING -> if (authorizationConfirmed) {
+            "Авторизация подтверждена · получаем котировки"
+        } else {
+            "Проверяем AUTH / подключаем WebSocket"
+        }
+        PocketConnectionIndicator.CONNECTED ->
+            "POCKET OPTION ПОДКЛЮЧЁН — КОТИРОВКИ ПОЛУЧАЮТСЯ"
+        PocketConnectionIndicator.ERROR -> when {
+            devBrowserStatus.contains("не найден", ignoreCase = true) ||
+                devBrowserStatus.contains("ошибка", ignoreCase = true) ->
+                "Devel Browser: $devBrowserStatus"
+            pocketPageStatus.contains("ошибка", ignoreCase = true) ->
+                "Pocket Option: $pocketPageStatus"
+            authTransferStatus.contains("недействителен", ignoreCase = true) ||
+                authTransferStatus.contains("отклонена", ignoreCase = true) ||
+                authTransferStatus.contains("не найден", ignoreCase = true) -> "AUTH: $authTransferStatus"
+            else -> connectionStatus.lines().drop(1).firstOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: "Ошибка подключения"
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -636,9 +700,26 @@ private fun SettingsScreen(
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SectionTitle("Подключение", "Dev Browser · импорт HAR / AUTH")
+        SectionTitle("Подключение", "Devel Browser · импорт HAR / AUTH")
         CardPanel {
-            StatusLine("Dev Browser", devBrowserStatus, devBrowserStatus == "Найден")
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(13.dp)
+                        .background(indicatorColor, CircleShape),
+                )
+                Text(
+                    indicatorText,
+                    color = indicatorColor,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            StatusLine("Devel Browser", devBrowserStatus, devBrowserStatus == "Найден")
             StatusLine("Pocket Option", pocketPageStatus, pocketPageStatus == "Возврат выполнен")
             StatusLine(
                 "AUTH",
@@ -658,13 +739,21 @@ private fun SettingsScreen(
             StatusLine(
                 "Котировки",
                 when {
-                    freshQuoteReceived -> "Актуальные"
+                    freshQuoteReceived -> "Актуальные · $quoteUpdateCount обновления"
                     firstQuoteReceived -> "Получены · ожидается обновление"
                     else -> "Не получены"
                 },
-                freshQuoteReceived,
+                freshQuoteReceived && quoteUpdateCount >= 2,
             )
-            StatusLine("Аккаунт", if (accountType == "DEMO") "DEMO подтверждён" else "Не подтверждён", accountType == "DEMO")
+            StatusLine(
+                "Аккаунт",
+                when (accountType) {
+                    "DEMO" -> "DEMO подтверждён сервером"
+                    "REAL" -> "Обнаружен REAL-счёт. Переключитесь на DEMO"
+                    else -> "Не удалось подтвердить DEMO-режим"
+                },
+                accountType == "DEMO",
+            )
             Spacer(Modifier.height(6.dp))
             Text(connectionStatus.lines().drop(1).joinToString("\n").take(700), color = TextMuted, fontSize = 10.sp, lineHeight = 15.sp)
             Text(
@@ -682,7 +771,47 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = PanelRaised, contentColor = TextPrimary),
             ) {
-                Text("ПОДКЛЮЧИТЬ POCKET OPTION")
+                Text("ПОДКЛЮЧИТЬ ЧЕРЕЗ DEVEL BROWSER")
+            }
+            if (browserDemoConfirmationPending) {
+                Button(
+                    onClick = onConfirmPocketDemo,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFF8A32),
+                        contentColor = Color(0xFF1B1006),
+                    ),
+                ) {
+                    Text("Я ПОДКЛЮЧИЛСЯ К DEMO")
+                }
+            }
+            Button(
+                onClick = { manualAuthExpanded = !manualAuthExpanded },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = PanelRaised, contentColor = TextPrimary),
+            ) {
+                Text("РУЧНОЕ ПОДКЛЮЧЕНИЕ AUTH")
+            }
+            if (pocketLoginRequired) {
+                Text(
+                    "Сервер отклонил переданный AUTH. Требуется повторный вход в аккаунт.",
+                    color = Color(0xFFFF8A32),
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                )
+                Button(
+                    onClick = onPocketLogin,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PanelRaised,
+                        contentColor = TextPrimary,
+                    ),
+                ) {
+                    Text("АВТОРИЗОВАТЬСЯ")
+                }
             }
             Button(
                 onClick = onImportPocketAuth,
@@ -696,31 +825,38 @@ private fun SettingsScreen(
                 "Кнопка открывает pocketoption.com в Devel Browser. После загрузки откройте Web Inspector, " +
                     "Network и экспорт HAR (загрузка/поделиться). Передайте HAR в Trade Matrix AI: приложение " +
                     "ищет Socket.IO AUTH именно в WebSocket frames, проверяет Demo и отправляет его существующему " +
-                    "клиенту. Само переключение панели и экспорт требуют действия в браузере.",
+                    "клиенту. Само переключение панели и экспорт требуют действия в браузере. " +
+                    "Приложение не может проверить состояние входа или продолжить чтение данных из другого приложения " +
+                    "без экспорта.",
                 color = TextMuted,
                 fontSize = 10.sp,
                 lineHeight = 14.sp,
             )
-            OutlinedTextField(
-                value = authInput,
-                onValueChange = onAuthInputChange,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Пакет AUTH / SSID") },
-                placeholder = { Text("Вставьте пакет авторизации") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = false,
-                minLines = 2,
-                maxLines = 4,
-                shape = RoundedCornerShape(12.dp),
-            )
-            Button(
-                onClick = onConnectPocket,
-                enabled = authInput.isNotBlank(),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Color(0xFF07130D)),
-            ) {
-                Text(if (connected) "ПЕРЕПОДКЛЮЧИТЬ" else "ПОДКЛЮЧИТЬ АККАУНТ", fontWeight = FontWeight.Bold)
+            if (manualAuthExpanded) {
+                OutlinedTextField(
+                    value = authInput,
+                    onValueChange = onAuthInputChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Полное сообщение Socket.IO AUTH") },
+                    placeholder = { Text("""42["auth", {...}]""") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = false,
+                    minLines = 6,
+                    maxLines = 10,
+                    shape = RoundedCornerShape(12.dp),
+                )
+                Button(
+                    onClick = onConnectPocket,
+                    enabled = authInput.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Green,
+                        contentColor = Color(0xFF07130D),
+                    ),
+                ) {
+                    Text("ПРОВЕРИТЬ И ПОДКЛЮЧИТЬСЯ", fontWeight = FontWeight.Bold)
+                }
             }
         }
 

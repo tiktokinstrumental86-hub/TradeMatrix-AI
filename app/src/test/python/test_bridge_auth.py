@@ -156,6 +156,7 @@ class BridgeAuthParserTest(unittest.TestCase):
         result = json.loads(self.bridge.extract_imported_auth(json.dumps(har)))
 
         self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "AUTH_NOT_FOUND")
         self.assertIn("Socket.IO AUTH", result["error"])
         self.assertNotIn(bearer, json.dumps(result))
 
@@ -172,7 +173,7 @@ class BridgeAuthParserTest(unittest.TestCase):
         result = json.loads(self.bridge.extract_imported_auth(json.dumps(har)))
 
         self.assertFalse(result["ok"])
-        self.assertIn("platform", result["error"])
+        self.assertEqual(result["code"], "DEMO_MODE_UNCONFIRMED")
         self.assertNotIn("masked-session-token", json.dumps(result))
 
     def test_import_rejects_real_auth_and_missing_platform(self):
@@ -191,24 +192,69 @@ class BridgeAuthParserTest(unittest.TestCase):
         )
 
         self.assertFalse(real_result["ok"])
-        self.assertIn("Demo", real_result["error"])
+        self.assertEqual(real_result["code"], "REAL_ACCOUNT")
+        self.assertIn("REAL", real_result["error"])
         self.assertFalse(missing_platform_result["ok"])
         self.assertIn("platform", missing_platform_result["error"])
         self.assertNotIn("masked-session-token", json.dumps(real_result))
 
-    def test_import_accepts_demo_url_when_is_demo_field_is_absent(self):
+    def test_import_does_not_infer_demo_mode_from_url(self):
         packet = (
             '42["auth",{"sessionToken":"masked-session-token","uid":123456,'
             '"platform":9,"currentUrl":"cabinet/demo-quick-high-low"}]'
         )
 
         result = json.loads(self.bridge.extract_imported_auth(packet))
-        payload, error = self.bridge._extract_auth_object(result["auth_packet"])
 
-        self.assertTrue(result["ok"])
-        self.assertIsNone(error)
-        self.assertEqual(payload["isDemo"], 1)
-        self.assertEqual(payload["platform"], 9)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "DEMO_MODE_UNCONFIRMED")
+        self.assertIn("подтвердить DEMO", result["error"])
+        self.assertNotIn("masked-session-token", json.dumps(result))
+
+    def test_import_rejects_ambiguous_demo_flag(self):
+        packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123456,'
+            '"platform":9,"isDemo":2}]'
+        )
+
+        result = json.loads(self.bridge.extract_imported_auth(packet))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "DEMO_MODE_UNCONFIRMED")
+        self.assertNotIn("masked-session-token", json.dumps(result))
+
+    def test_import_does_not_fall_back_to_older_demo_auth_after_real_switch(self):
+        old_demo = (
+            '42["auth",{"sessionToken":"old-session","uid":123456,'
+            '"platform":9,"isDemo":1}]'
+        )
+        current_real = (
+            '42["auth",{"sessionToken":"current-session","uid":123456,'
+            '"platform":9,"isDemo":0}]'
+        )
+        har_files = [
+            {
+                "log": {
+                    "entries": [
+                        {"_webSocketMessages": [{"type": "send", "data": old_demo}]}
+                    ]
+                }
+            },
+            {
+                "log": {
+                    "entries": [
+                        {"_webSocketMessages": [{"type": "send", "data": current_real}]}
+                    ]
+                }
+            },
+        ]
+
+        result = json.loads(self.bridge.extract_imported_auth(json.dumps(har_files)))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "REAL_ACCOUNT")
+        self.assertNotIn("old-session", json.dumps(result))
+        self.assertNotIn("current-session", json.dumps(result))
 
     def test_invalid_json_is_rejected(self):
         payload, error = self.bridge._extract_auth_object(
@@ -263,7 +309,10 @@ class BridgeAuthParserTest(unittest.TestCase):
             def disconnect_websocket(self):
                 return True
 
-        packet = '42["auth",{"sessionToken":"masked-session-token","uid":123}]'
+        packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123,'
+            '"platform":9,"isDemo":1}]'
+        )
         with patch.object(self.bridge, "PocketOption", AcceptedPocketOption):
             self.bridge._api = None
             result = json.loads(self.bridge.connect(packet))
@@ -284,7 +333,10 @@ class BridgeAuthParserTest(unittest.TestCase):
             def disconnect_websocket(self):
                 return True
 
-        packet = '42["auth",{"sessionToken":"masked-session-token","uid":123}]'
+        packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123,'
+            '"platform":9,"isDemo":1}]'
+        )
         with patch.object(self.bridge, "PocketOption", RejectedPocketOption):
             self.bridge._api = None
             result = json.loads(self.bridge.connect(packet))
@@ -307,7 +359,8 @@ class BridgeAuthParserTest(unittest.TestCase):
                 return True
 
         packet = (
-            '42["auth",{"sessionToken":"' + secret + '","uid":123}]'
+            '42["auth",{"sessionToken":"' + secret + '","uid":123,'
+            '"platform":9,"isDemo":1}]'
         )
         with patch.object(self.bridge, "PocketOption", FailingPocketOption):
             self.bridge._api = None
@@ -316,35 +369,41 @@ class BridgeAuthParserTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertNotIn(secret, json.dumps(result))
 
-    def test_account_mode_is_unknown_when_packet_does_not_confirm_it(self):
-        class AcceptedPocketOption:
+    def test_unknown_account_mode_is_rejected_before_websocket_connection(self):
+        class MustNotConnect:
             def __init__(self, _packet):
-                pass
+                raise AssertionError("WebSocket must not start without explicit Demo mode")
 
-            def connect(self):
-                return True, None
-
-            def check_connect(self):
-                return True
-
-            def is_time_synced(self):
-                return True
-
-            def get_assets(self):
-                return {"EURUSD": {"is_available": True}}
-
-            def get_server_timestamp(self):
-                return 1_700_000_000
-
-            def disconnect_websocket(self):
-                return True
-
-        packet = '42["auth",{"sessionToken":"masked-session-token","uid":123}]'
-        with patch.object(self.bridge, "PocketOption", AcceptedPocketOption):
+        packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123,'
+            '"platform":9,"currentUrl":"cabinet/demo-quick-high-low"}]'
+        )
+        with patch.object(self.bridge, "PocketOption", MustNotConnect):
             self.bridge._api = None
             result = json.loads(self.bridge.connect(packet))
 
-        self.assertEqual(result["account_type"], "UNKNOWN")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "DEMO_MODE_UNCONFIRMED")
+
+    def test_real_account_is_rejected_before_websocket_connection(self):
+        class MustNotConnect:
+            def __init__(self, _packet):
+                raise AssertionError("WebSocket must not start for a REAL account")
+
+        packet = (
+            '42["auth",{"sessionToken":"masked-session-token","uid":123,'
+            '"platform":9,"isDemo":0}]'
+        )
+        with patch.object(self.bridge, "PocketOption", MustNotConnect):
+            self.bridge._api = None
+            result = json.loads(self.bridge.connect(packet))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "REAL_ACCOUNT")
+        self.assertEqual(
+            result["error"],
+            "Обнаружен REAL-счёт. Переключитесь на DEMO.",
+        )
 
     def test_quote_returns_latest_real_tick_and_catalog_identifier(self):
         class ConnectedAPI:

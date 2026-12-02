@@ -329,57 +329,92 @@ def extract_imported_auth(content):
     if not candidates:
         return _json({
             "ok": False,
+            "code": "AUTH_NOT_FOUND",
             "error": 'В переданных данных не найден полный Socket.IO AUTH-пакет "42"',
         })
 
-    last_error = "AUTH-пакет не содержит необходимых Demo-параметров"
-    for payload in reversed(candidates):
-        session = payload.get("sessionToken") or payload.get("session")
-        uid = payload.get("uid")
-        platform = payload.get("platform")
-        if not isinstance(session, str) or not session.strip() or session.strip() in ("...", "…", "<...>"):
-            last_error = "В AUTH-пакете отсутствует корректный session"
-            continue
-        if isinstance(uid, bool) or not isinstance(uid, (str, int)) or not str(uid).strip():
-            last_error = "В AUTH-пакете отсутствует корректный uid"
-            continue
-        if str(uid).strip() in ("...", "…", "<...>"):
-            last_error = "В AUTH-пакете отсутствует корректный uid"
-            continue
-        if isinstance(platform, bool) or not (
-            isinstance(platform, int)
-            or isinstance(platform, str) and platform.strip().isdigit()
-        ):
-            last_error = "В AUTH-пакете отсутствует корректный platform"
-            continue
-
-        demo_value = payload.get("isDemo")
-        if isinstance(demo_value, bool):
-            is_demo = demo_value
-        elif isinstance(demo_value, (int, float)):
-            is_demo = demo_value == 1
-        elif isinstance(demo_value, str) and demo_value.strip():
-            is_demo = demo_value.strip().lower() in ("1", "true", "demo", "yes")
+    payload = candidates[-1]
+    demo_value = payload.get("isDemo")
+    if isinstance(demo_value, bool):
+        is_demo = demo_value
+    elif isinstance(demo_value, (int, float)):
+        if demo_value == 1:
+            is_demo = True
+        elif demo_value == 0:
+            is_demo = False
         else:
-            current_url = str(payload.get("currentUrl") or "").lower()
-            is_demo = "/demo" in current_url or "demo-" in current_url
-        if not is_demo:
-            last_error = "Импорт отклонён: AUTH-пакет не подтверждает Demo-режим"
-            continue
+            return _json({
+                "ok": False,
+                "code": "DEMO_MODE_UNCONFIRMED",
+                "error": "Не удалось подтвердить DEMO-режим по данным сессии",
+            })
+    elif isinstance(demo_value, str) and demo_value.strip():
+        normalized_demo = demo_value.strip().lower()
+        if normalized_demo in ("1", "true", "demo", "yes"):
+            is_demo = True
+        elif normalized_demo in ("0", "false", "real", "live", "no"):
+            is_demo = False
+        else:
+            return _json({
+                "ok": False,
+                "code": "DEMO_MODE_UNCONFIRMED",
+                "error": "Не удалось подтвердить DEMO-режим по данным сессии",
+            })
+    else:
+        return _json({
+            "ok": False,
+            "code": "DEMO_MODE_UNCONFIRMED",
+            "error": "Не удалось подтвердить DEMO-режим по данным сессии",
+        })
+    if not is_demo:
+        return _json({
+            "ok": False,
+            "code": "REAL_ACCOUNT",
+            "error": "Обнаружен REAL-счёт. Переключитесь на DEMO.",
+        })
 
-        normalized = dict(payload)
-        normalized["session"] = session
-        normalized["uid"] = uid
-        normalized["isDemo"] = 1
-        normalized["platform"] = int(platform)
-        packet = "42" + json.dumps(
-            ["auth", normalized],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        return _json({"ok": True, "auth_packet": packet})
+    session = payload.get("sessionToken") or payload.get("session")
+    uid = payload.get("uid")
+    platform = payload.get("platform")
+    if not isinstance(session, str) or not session.strip() or session.strip() in ("...", "…", "<...>"):
+        return _json({
+            "ok": False,
+            "code": "AUTH_INVALID",
+            "error": "В AUTH-пакете отсутствует корректный session",
+        })
+    if isinstance(uid, bool) or not isinstance(uid, (str, int)) or not str(uid).strip():
+        return _json({
+            "ok": False,
+            "code": "AUTH_INVALID",
+            "error": "В AUTH-пакете отсутствует корректный uid",
+        })
+    if str(uid).strip() in ("...", "…", "<...>"):
+        return _json({
+            "ok": False,
+            "code": "AUTH_INVALID",
+            "error": "В AUTH-пакете отсутствует корректный uid",
+        })
+    if isinstance(platform, bool) or not (
+        isinstance(platform, int)
+        or isinstance(platform, str) and platform.strip().isdigit()
+    ):
+        return _json({
+            "ok": False,
+            "code": "AUTH_INVALID",
+            "error": "В AUTH-пакете отсутствует корректный platform",
+        })
 
-    return _json({"ok": False, "error": last_error})
+    normalized = dict(payload)
+    normalized["session"] = session
+    normalized["uid"] = uid
+    normalized["isDemo"] = 1
+    normalized["platform"] = int(platform)
+    packet = "42" + json.dumps(
+        ["auth", normalized],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return _json({"ok": True, "code": "DEMO_CONFIRMED", "auth_packet": packet})
 
 
 def _disconnect_api():
@@ -426,20 +461,60 @@ def connect(ssid):
         normalized["session"] = session
         normalized["sessionToken"] = session
         normalized["uid"] = payload["uid"]
-        current_url = str(normalized.get("currentUrl") or "").lower()
+        platform = payload.get("platform")
+        if isinstance(platform, bool) or not (
+            isinstance(platform, int)
+            or isinstance(platform, str) and platform.strip().isdigit()
+        ):
+            global_value.connection_phase = "Ошибка подключения"
+            return _json({
+                "ok": False,
+                "code": "AUTH_INVALID",
+                "error": "В AUTH-пакете отсутствует корректный platform",
+            })
+        normalized["platform"] = int(platform)
         is_demo_value = payload.get("isDemo")
         if isinstance(is_demo_value, bool):
             is_demo = is_demo_value
             mode_confirmed = True
         elif isinstance(is_demo_value, (int, float)):
-            is_demo = is_demo_value != 0
-            mode_confirmed = True
+            if is_demo_value == 1:
+                is_demo = True
+                mode_confirmed = True
+            elif is_demo_value == 0:
+                is_demo = False
+                mode_confirmed = True
+            else:
+                is_demo = False
+                mode_confirmed = False
         elif isinstance(is_demo_value, str) and is_demo_value.strip():
-            is_demo = is_demo_value.strip().lower() not in ("0", "false", "real", "live")
-            mode_confirmed = True
+            normalized_demo = is_demo_value.strip().lower()
+            if normalized_demo in ("1", "true", "demo", "yes"):
+                is_demo = True
+                mode_confirmed = True
+            elif normalized_demo in ("0", "false", "real", "live", "no"):
+                is_demo = False
+                mode_confirmed = True
+            else:
+                is_demo = False
+                mode_confirmed = False
         else:
-            is_demo = "/real-" not in current_url and "/live-" not in current_url
-            mode_confirmed = "/demo" in current_url or "/real-" in current_url or "/live-" in current_url
+            is_demo = False
+            mode_confirmed = False
+        if not mode_confirmed:
+            global_value.connection_phase = "Ошибка подключения"
+            return _json({
+                "ok": False,
+                "code": "DEMO_MODE_UNCONFIRMED",
+                "error": "Не удалось подтвердить DEMO-режим",
+            })
+        if not is_demo:
+            global_value.connection_phase = "Ошибка подключения"
+            return _json({
+                "ok": False,
+                "code": "REAL_ACCOUNT",
+                "error": "Обнаружен REAL-счёт. Переключитесь на DEMO.",
+            })
         normalized["isDemo"] = 1 if is_demo else 0
         normalized_packet = "42" + json.dumps(["auth", normalized], ensure_ascii=False, separators=(",", ":"))
         try:
