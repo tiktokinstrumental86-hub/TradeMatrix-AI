@@ -446,15 +446,34 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(incoming: Intent?) {
-        if (incoming?.action != Intent.ACTION_SEND) return
+        if (incoming == null) return
+        if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
         authTransferStatus = "Получен файл или текст; поиск AUTH"
 
-        @Suppress("DEPRECATION")
-        val streamUri = incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-            ?: incoming.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-        if (streamUri != null) {
-            importSharedUri(streamUri)
-            return
+        if (incoming.action == Intent.ACTION_SEND_MULTIPLE) {
+            @Suppress("DEPRECATION")
+            val sharedUris = incoming.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                .orEmpty()
+                .ifEmpty {
+                    buildList {
+                        val clip = incoming.clipData ?: return@buildList
+                        for (index in 0 until clip.itemCount) {
+                            clip.getItemAt(index).uri?.let(::add)
+                        }
+                    }
+                }
+            if (sharedUris.isNotEmpty()) {
+                importSharedUris(sharedUris)
+                return
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val streamUri = incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                ?: incoming.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            if (streamUri != null) {
+                importSharedUri(streamUri)
+                return
+            }
         }
 
         val sharedText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
@@ -481,6 +500,44 @@ class MainActivity : ComponentActivity() {
                 return@execute
             }
             importSharedContent(content)
+        }
+    }
+
+    private fun importSharedUris(uris: List<Uri>) {
+        importExecutor.execute {
+            var lastError = "В переданных файлах не найден полный Demo AUTH"
+            for (uri in uris) {
+                val content = try {
+                    contentResolver.openInputStream(uri)?.use(::readImportedText)
+                        ?: throw IllegalStateException("Не удалось открыть переданный файл")
+                } catch (error: Exception) {
+                    lastError = "Не удалось прочитать файл (${error.javaClass.simpleName})"
+                    continue
+                }
+                val result = try {
+                    PocketPythonBridge.extractImportedAuth(content)
+                } catch (error: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", "Не удалось разобрать HAR / AUTH (${error.javaClass.simpleName})")
+                    }
+                }
+                if (result.optBoolean("ok", false)) {
+                    val packet = result.optString("auth_packet")
+                    if (packet.isNotBlank()) {
+                        handler.post {
+                            authInput = ""
+                            connectPocketAccount(packet, "Demo AUTH из общего экспорта; проверка сервера")
+                        }
+                        return@execute
+                    }
+                }
+                lastError = result.optString("error").ifBlank { lastError }
+            }
+            handler.post {
+                authTransferStatus = "AUTH не найден или недействителен"
+                connectionStatusText = "Состояние: ошибка импорта\n$lastError"
+            }
         }
     }
 
